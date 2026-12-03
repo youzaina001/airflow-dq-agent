@@ -125,6 +125,8 @@ def test_suite_evaluates_a_registered_check() -> None:
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=1, fingerprint="targets:ext-invoice-null-v1")
 

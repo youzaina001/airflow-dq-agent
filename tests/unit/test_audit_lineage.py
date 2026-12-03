@@ -7,9 +7,10 @@ from airflow_dq_agent.agent import run_proposal_agent
 from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
 from airflow_dq_agent.contracts.models import ExecutablePlanItem, TargetSet
 from airflow_dq_agent.demo import seeded_failure_report
+from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.planning import compile_remediation_plan
 from airflow_dq_agent.traces import candidate_proposal_event, quality_report_event
-from airflow_dq_agent.traces.lineage import plan_event
+from airflow_dq_agent.traces.lineage import apply_result_event, plan_event
 
 
 @pytest.fixture(autouse=True)
@@ -18,6 +19,8 @@ def _default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:lineage-v1")
 
@@ -52,3 +55,33 @@ def test_plan_event_retains_minimized_target_set_summary() -> None:
     assert event.target_set_fingerprint == canonical_fingerprint(
         [item.target_set.fingerprint for item in executable]
     )
+
+
+def test_apply_result_event_refuses_missing_evaluation_audit_event_id() -> None:
+    report = seeded_failure_report()
+    agent_run = run_proposal_agent(report)
+    plan = compile_remediation_plan(report, agent_run.proposal, target_sets=_TargetSets())
+    evaluation = evaluate_plan(plan)
+
+    for bad_audit_id in (None, "", "   "):
+        missing = evaluation.model_copy(update={"audit_event_id": bad_audit_id})
+        with pytest.raises(ValueError, match="persisted predecessor audit event id"):
+            apply_result_event(
+                plan,
+                missing,
+                None,
+                result_id="result-1",
+                result_fingerprint="sha256:result",
+                dry_run=True,
+            )
+
+    bound = evaluation.model_copy(update={"audit_event_id": "eval-event-root"})
+    event = apply_result_event(
+        plan,
+        bound,
+        None,
+        result_id="result-1",
+        result_fingerprint="sha256:result",
+        dry_run=True,
+    )
+    assert event.predecessor_ids == ["eval-event-root"]

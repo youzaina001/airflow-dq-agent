@@ -40,6 +40,7 @@ OVERRIDE_DSN = "postgresql+psycopg://override:ov-secret@ov-host:65432/warehouse"
 SAMPLE_CHECK_ID = "fact_orders.total_amount.completeness"
 OBSERVED_TABLE = "dim_customer"
 SUITE_ENGINE = "airflow_dq_agent.quality.suite.make_engine"
+CLI_ENGINE = "airflow_dq_agent.cli.make_engine"
 RUNNER_ENGINE = "airflow_dq_agent.agent.runner.make_engine"
 
 
@@ -117,7 +118,7 @@ def test_cli_suite_uses_configured_read_dsn(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _configure_credentials(monkeypatch)
-    seen = _capture_engine(monkeypatch, SUITE_ENGINE)
+    seen = _capture_engine(monkeypatch, CLI_ENGINE)
 
     assert main(["suite"]) == 2
 
@@ -136,7 +137,7 @@ def test_cli_suite_uses_warehouse_only_when_no_read_setting(
     monkeypatch.delenv("READ_DSN", raising=False)
     monkeypatch.setenv("WAREHOUSE_DSN", WAREHOUSE_DSN)
     monkeypatch.setenv("APPLY_DSN", APPLY_DSN)
-    seen = _capture_engine(monkeypatch, SUITE_ENGINE)
+    seen = _capture_engine(monkeypatch, CLI_ENGINE)
 
     assert main(["suite"]) == 2
 
@@ -482,14 +483,24 @@ def test_dag_suite_uses_bound_settings_not_stale_process_env(
     module, tasks = _load_dag_tasks(monkeypatch)
     seen: list[str | None] = []
 
-    def fake_suite(dsn: str | None = None):
+    class _FakeEngine:
+        def dispose(self) -> None:
+            return None
+
+    class _Trail:
+        def record_report(self, report: object) -> object:
+            return type("Recorded", (), {"report": report})()
+
+    def fake_make_engine(dsn: str | None = None) -> _FakeEngine:
         seen.append(dsn)
-        return seeded_failure_report()
+        return _FakeEngine()
 
     module.settings = module.settings.model_copy(
         update={"warehouse_dsn": OVERRIDE_DSN, "read_dsn": None}
     )
-    monkeypatch.setattr(module, "run_quality_suite", fake_suite)
+    monkeypatch.setattr(module, "make_engine", fake_make_engine)
+    monkeypatch.setattr(module, "read_quality_suite", lambda _engine: seeded_failure_report())
+    monkeypatch.setattr(module, "audit_trail_for_settings", lambda _settings: _Trail())
     tasks["run_suite_task"]()
 
     assert seen == [OVERRIDE_DSN]
@@ -504,14 +515,24 @@ def test_dag_suite_uses_bound_read_dsn_not_process_env_or_warehouse(
     monkeypatch.setenv("WAREHOUSE_DSN", WAREHOUSE_DSN)
     seen: list[str | None] = []
 
-    def fake_suite(dsn: str | None = None):
+    class _FakeEngine:
+        def dispose(self) -> None:
+            return None
+
+    class _Trail:
+        def record_report(self, report: object) -> object:
+            return type("Recorded", (), {"report": report})()
+
+    def fake_make_engine(dsn: str | None = None) -> _FakeEngine:
         seen.append(dsn)
-        return seeded_failure_report()
+        return _FakeEngine()
 
     module.settings = module.settings.model_copy(
         update={"warehouse_dsn": WAREHOUSE_DSN, "read_dsn": OVERRIDE_DSN}
     )
-    monkeypatch.setattr(module, "run_quality_suite", fake_suite)
+    monkeypatch.setattr(module, "make_engine", fake_make_engine)
+    monkeypatch.setattr(module, "read_quality_suite", lambda _engine: seeded_failure_report())
+    monkeypatch.setattr(module, "audit_trail_for_settings", lambda _settings: _Trail())
     tasks["run_suite_task"]()
 
     assert seen == [OVERRIDE_DSN]

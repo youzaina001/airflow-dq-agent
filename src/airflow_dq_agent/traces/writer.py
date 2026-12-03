@@ -3,29 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
-from airflow_dq_agent.config import get_settings
-from airflow_dq_agent.contracts.models import (
-    AuditEvent,
-    EvalReport,
-    QualitySuiteReport,
-)
-from airflow_dq_agent.traces.lineage import (
-    candidate_proposal_event,
-    quality_report_event,
-)
+from airflow_dq_agent.config import Settings, get_settings
+from airflow_dq_agent.contracts.models import AuditEvent, QualitySuiteReport
+from airflow_dq_agent.traces.lineage import quality_report_event
 from airflow_dq_agent.warehouse.db import make_engine
 
-if TYPE_CHECKING:
-    from airflow_dq_agent.agent.runner import AgentRun
-
 TRACE_FILENAME = "agent-traces.jsonl"
+
+logger = logging.getLogger(__name__)
+
+
+class AuditConflictError(ValueError):
+    """Raised when an existing trace_id is reused for a different event payload or fingerprint."""
 
 
 class AuditSink(Protocol):
@@ -34,6 +32,24 @@ class AuditSink(Protocol):
     def append(self, event: AuditEvent) -> None: ...
 
     def record_check_runs(self, report: QualitySuiteReport) -> None: ...
+
+
+@dataclass(frozen=True)
+class MirrorOutcome:
+    """The non-throwing result of the supplementary JSONL mirror write."""
+
+    ok: bool
+    path: Path | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class RecordedReport:
+    """One quality report recorded as a single audit root event plus its mirror outcome."""
+
+    report: QualitySuiteReport
+    event: AuditEvent
+    mirror: MirrorOutcome
 
 
 def _trace_path(directory: Path | None = None) -> Path:
@@ -69,6 +85,71 @@ def _check_run_body(report: QualitySuiteReport, check_index: int) -> dict[str, o
     }
 
 
+def _serialize_event(event: AuditEvent) -> str:
+    return json.dumps(event.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+
+
+def _parse_stored_event(body: object) -> AuditEvent:
+    if isinstance(body, (bytes, str)):
+        return AuditEvent.model_validate_json(body)
+    return AuditEvent.model_validate(body)
+
+
+def _insert_trace(connection: Connection, event: AuditEvent) -> bool:
+    """Insert one trace row; return True on fresh insert, False on idempotent replay."""
+    body = _serialize_event(event)
+    result = connection.execute(
+        text(
+            "INSERT INTO dq.traces (trace_id, kind, body) "
+            "VALUES (:trace_id, :kind, CAST(:body AS jsonb)) "
+            "ON CONFLICT (trace_id) DO NOTHING RETURNING trace_id"
+        ),
+        {"trace_id": event.event_id, "kind": event.kind, "body": body},
+    )
+    if result is None or result.first() is not None:
+        return True
+    row = connection.execute(
+        text("SELECT kind, body FROM dq.traces WHERE trace_id = :trace_id"),
+        {"trace_id": event.event_id},
+    ).first()
+    if row is None:
+        raise AuditConflictError(f"Audit event conflict for event_id={event.event_id}")
+    try:
+        stored = _parse_stored_event(row[1])
+    except (ValueError, TypeError) as exc:
+        raise AuditConflictError(f"Audit event conflict for event_id={event.event_id}") from exc
+    if (
+        row[0] != event.kind
+        or stored.fingerprint != event.fingerprint
+        or _serialize_event(stored) != body
+    ):
+        raise AuditConflictError(
+            f"Audit event conflict for event_id={event.event_id}: existing payload differs"
+        )
+    return False
+
+
+def _insert_check_runs(connection: Connection, report: QualitySuiteReport) -> None:
+    for index, check in enumerate(report.checks):
+        body = _check_run_body(report, index)
+        connection.execute(
+            text(
+                "INSERT INTO dq.check_runs "
+                "(run_id, check_id, status, n_failed, n_total, body) "
+                "VALUES (:run_id, :check_id, :status, :n_failed, :n_total, "
+                "CAST(:body AS jsonb))"
+            ),
+            {
+                "run_id": report.run_id,
+                "check_id": check.check_id,
+                "status": check.status.value,
+                "n_failed": check.n_failed,
+                "n_total": check.n_total,
+                "body": json.dumps(body, sort_keys=True, separators=(",", ":")),
+            },
+        )
+
+
 class JsonlAuditSink:
     """Supplementary append-only local audit for shadow mode and diagnostics."""
 
@@ -98,44 +179,104 @@ class PostgresAuditSink:
         return self._engine if self._engine is not None else make_engine(self._dsn)
 
     def append(self, event: AuditEvent) -> None:
-        body = json.dumps(event.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         engine = self._resolve_engine()
         with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "INSERT INTO dq.traces (trace_id, kind, body) "
-                    "VALUES (:trace_id, :kind, CAST(:body AS jsonb))"
-                ),
-                {"trace_id": event.event_id, "kind": event.kind, "body": body},
-            )
+            _insert_trace(connection, event)
 
     def record_check_runs(self, report: QualitySuiteReport) -> None:
         engine = self._resolve_engine()
         with engine.begin() as connection:
-            for index, check in enumerate(report.checks):
-                body = _check_run_body(report, index)
-                connection.execute(
-                    text(
-                        "INSERT INTO dq.check_runs "
-                        "(run_id, check_id, status, n_failed, n_total, body) "
-                        "VALUES (:run_id, :check_id, :status, :n_failed, :n_total, "
-                        "CAST(:body AS jsonb))"
-                    ),
-                    {
-                        "run_id": report.run_id,
-                        "check_id": check.check_id,
-                        "status": check.status.value,
-                        "n_failed": check.n_failed,
-                        "n_total": check.n_total,
-                        "body": json.dumps(body, sort_keys=True, separators=(",", ":")),
-                    },
+            _insert_check_runs(connection, report)
+
+    def record_report(self, report: QualitySuiteReport, event: AuditEvent) -> None:
+        """Persist the report event and its check runs in one atomic transaction.
+
+        Inserting dq.traces first guarantees that a replay or an AuditConflictError
+        never writes duplicate dq.check_runs rows, and any check-run failure rolls
+        back the trace row atomically.
+        """
+        engine = self._resolve_engine()
+        with engine.begin() as connection:
+            if _insert_trace(connection, event):
+                _insert_check_runs(connection, report)
+
+
+class AuditTrail:
+    """Explicitly configured audit trail: authoritative sink first, then a JSONL mirror.
+
+    Configuration is fully explicit: no settings are read inside this class. When a
+    Postgres sink is present its failure aborts before the mirror, and a mirror
+    failure after a successful Postgres commit is reported, not raised.
+    """
+
+    def __init__(self, postgres: AuditSink | None, jsonl_dir: Path, require_postgres: bool) -> None:
+        if require_postgres and postgres is None:
+            raise ValueError("AuditTrail requires a Postgres audit sink when require_postgres=True")
+        self._postgres = postgres
+        self._jsonl_dir = jsonl_dir
+        self._require_postgres = require_postgres or (postgres is not None)
+
+    def _write_jsonl(self, event: AuditEvent) -> MirrorOutcome:
+        path = self._jsonl_dir / TRACE_FILENAME
+        if self._postgres is not None:
+            try:
+                self._jsonl_dir.mkdir(parents=True, exist_ok=True)
+                _append_jsonl(event, path)
+            except Exception as exc:
+                logger.warning(
+                    "audit jsonl mirror failed event_id=%s kind=%s error=%s",
+                    event.event_id,
+                    event.kind,
+                    type(exc).__name__,
                 )
+                return MirrorOutcome(ok=False, error=type(exc).__name__)
+        else:
+            self._jsonl_dir.mkdir(parents=True, exist_ok=True)
+            _append_jsonl(event, path)
+        return MirrorOutcome(ok=True, path=path)
+
+    def append(self, event: AuditEvent) -> MirrorOutcome:
+        if self._postgres is not None:
+            self._postgres.append(event)
+        return self._write_jsonl(event)
+
+    def record_report(self, report: QualitySuiteReport) -> RecordedReport:
+        event = quality_report_event(report)
+        if self._postgres is not None:
+            record_report = getattr(self._postgres, "record_report", None)
+            if callable(record_report):
+                record_report(report, event)
+            else:
+                self._postgres.record_check_runs(report)
+                self._postgres.append(event)
+        recorded = report.model_copy(update={"audit_event_id": event.event_id})
+        mirror = self._write_jsonl(event)
+        return RecordedReport(report=recorded, event=event, mirror=mirror)
 
 
-def _postgres_required(mirror_postgres: bool | None) -> bool:
-    settings = get_settings()
-    return settings.apply_mode == "hitl" or (
-        settings.trace_postgres if mirror_postgres is None else mirror_postgres
+def audit_trail_for_settings(
+    settings: Settings,
+    *,
+    audit_engine: Engine | None = None,
+    audit_dsn: str | None = None,
+    require_postgres: bool | None = None,
+    directory: Path | None = None,
+) -> AuditTrail:
+    """Build an AuditTrail from explicit settings at an entry edge (no get_settings inside)."""
+    needs_postgres = settings.apply_mode == "hitl" or (
+        settings.trace_postgres if require_postgres is None else require_postgres
+    )
+    if audit_engine is not None:
+        postgres: AuditSink | None = PostgresAuditSink(engine=audit_engine)
+        needs_postgres = True
+    elif needs_postgres:
+        postgres = PostgresAuditSink(audit_dsn or settings.audit_dsn or settings.warehouse_dsn)
+    else:
+        postgres = None
+    return AuditTrail(
+        postgres=postgres,
+        jsonl_dir=directory or settings.traces_dir,
+        require_postgres=needs_postgres,
     )
 
 
@@ -148,13 +289,14 @@ def append_event(
 ) -> Path:
     """Persist an event; HITL fails closed if its Postgres audit write fails."""
     settings = get_settings()
-    postgres_required = _postgres_required(mirror_postgres)
-    postgres_dsn = dsn or settings.audit_dsn or settings.warehouse_dsn
-    if postgres_required:
-        PostgresAuditSink(postgres_dsn).append(event)
-    path = _trace_path(directory)
-    _append_jsonl(event, path)
-    return path
+    trail = audit_trail_for_settings(
+        settings,
+        audit_dsn=dsn,
+        require_postgres=mirror_postgres,
+        directory=directory,
+    )
+    outcome = trail.append(event)
+    return outcome.path or ((directory or settings.traces_dir) / TRACE_FILENAME)
 
 
 def record_quality_report(
@@ -171,47 +313,36 @@ def record_quality_report(
     propagates before the JSONL mirror. It cannot be combined with dsn or mirror_postgres,
     which it would otherwise silently override.
     """
-    event = quality_report_event(report)
+    settings = get_settings()
     if audit_sink is not None:
         if dsn is not None or mirror_postgres is not None:
             raise ValueError(
                 "record_quality_report accepts audit_sink or dsn/mirror_postgres, not both"
             )
-        sink: AuditSink | None = audit_sink
-    elif _postgres_required(mirror_postgres):
-        settings = get_settings()
-        sink = PostgresAuditSink(dsn or settings.audit_dsn or settings.warehouse_dsn)
-    else:
-        sink = None
-    if sink is not None:
-        sink.record_check_runs(report)
-        sink.append(event)
-    JsonlAuditSink(directory).append(event)
-    return event
-
-
-def trace_agent_run(
-    agent_run: AgentRun,
-    report: QualitySuiteReport,
-    evaluation: EvalReport | None = None,
-    *,
-    dag_id: str | None = None,
-    directory: Path | None = None,
-    dsn: str | None = None,
-) -> AuditEvent:
-    """Append report and candidate lineage without raw agent payloads."""
-    del dag_id, evaluation
-    report_event = record_quality_report(report, directory=directory, dsn=dsn)
-    candidate_event = candidate_proposal_event(report, agent_run.proposal, report_event)
-    append_event(candidate_event, directory=directory, dsn=dsn)
-    return candidate_event
+        trail = AuditTrail(
+            postgres=audit_sink,
+            jsonl_dir=directory or settings.traces_dir,
+            require_postgres=True,
+        )
+        return trail.record_report(report).event
+    trail = audit_trail_for_settings(
+        settings,
+        audit_dsn=dsn,
+        require_postgres=mirror_postgres,
+        directory=directory,
+    )
+    return trail.record_report(report).event
 
 
 __all__ = [
+    "AuditConflictError",
     "AuditSink",
+    "AuditTrail",
     "JsonlAuditSink",
+    "MirrorOutcome",
     "PostgresAuditSink",
+    "RecordedReport",
     "append_event",
+    "audit_trail_for_settings",
     "record_quality_report",
-    "trace_agent_run",
 ]

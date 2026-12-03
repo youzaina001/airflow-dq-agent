@@ -29,6 +29,8 @@ _HEX_IDENTIFIER = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
 
 class _NoTargetLookup:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         raise AssertionError("unreviewed actions must not resolve a target set")
 
@@ -121,6 +123,8 @@ def test_compiler_blocks_when_remediation_target_set_cannot_be_resolved() -> Non
     candidate = _candidate("quarantine_nulls", failed.check_id, failed.contract_id)
 
     class FailingTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             raise ValueError("target lookup failed for order_id 9001 SHIPPPED")
 
@@ -137,6 +141,8 @@ def test_compiler_surfaces_resolver_bugs_instead_of_blocking() -> None:
     candidate = _candidate("quarantine_nulls", failed.check_id, failed.contract_id)
 
     class BuggyResolver:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             raise TypeError("resolver signature mismatch is a programming bug")
 
@@ -149,6 +155,8 @@ def test_compiler_blocks_with_bounded_reason_when_the_warehouse_is_unavailable()
     candidate = _candidate("quarantine_nulls", failed.check_id, failed.contract_id)
 
     class UnavailableWarehouse:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             raise OperationalError(
                 "SELECT 1", {}, Exception("warehouse connection refused during compilation")

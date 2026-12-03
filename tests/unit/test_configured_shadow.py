@@ -156,10 +156,14 @@ def test_empty_suite_stops_before_a_review(
     path = _write(tmp_path, "tables: []\nchecks: []\n")
     _configure(monkeypatch, path)
 
-    def fail_suite(_dsn: str) -> QualitySuiteReport:
+    def fail_engine(_dsn: str) -> object:
         raise AssertionError("empty suite must not open a read connection")
 
-    monkeypatch.setattr("airflow_dq_agent.cli.run_quality_suite", fail_suite)
+    def fail_suite(_engine: object) -> QualitySuiteReport:
+        raise AssertionError("empty suite must not open a read connection")
+
+    monkeypatch.setattr("airflow_dq_agent.cli.make_engine", fail_engine)
+    monkeypatch.setattr("airflow_dq_agent.cli.read_quality_suite", fail_suite)
     assert main(["shadow", "--registry", str(path)]) == 2
     output = capsys.readouterr().out
     assert "no checks ran" in output
@@ -172,10 +176,15 @@ def test_unavailable_read_connection_names_the_failure(
     path = _write(tmp_path, INVOICE_REGISTRY)
     _configure(monkeypatch, path)
 
-    def fail_suite(_dsn: str) -> QualitySuiteReport:
+    class _FakeEngine:
+        def dispose(self) -> None:
+            return None
+
+    def fail_suite(_engine: object) -> QualitySuiteReport:
         raise RuntimeError(READ_CONNECTION_FAILED)
 
-    monkeypatch.setattr("airflow_dq_agent.cli.run_quality_suite", fail_suite)
+    monkeypatch.setattr("airflow_dq_agent.cli.make_engine", lambda _dsn: _FakeEngine())
+    monkeypatch.setattr("airflow_dq_agent.cli.read_quality_suite", fail_suite)
     assert main(["shadow", "--registry", str(path)]) == 2
     output = capsys.readouterr().out
     assert READ_CONNECTION_FAILED in output
@@ -192,8 +201,14 @@ def test_check_errors_do_not_prepare_a_review(
     errored = failed.model_copy(
         update={"status": CheckStatus.ERROR, "n_failed": 0, "sample_failures": []}
     )
+
+    class _FakeEngine:
+        def dispose(self) -> None:
+            return None
+
     report = QualitySuiteReport(checks=[errored], observed_columns={})
-    monkeypatch.setattr("airflow_dq_agent.cli.run_quality_suite", lambda _dsn: report)
+    monkeypatch.setattr("airflow_dq_agent.cli.make_engine", lambda _dsn: _FakeEngine())
+    monkeypatch.setattr("airflow_dq_agent.cli.read_quality_suite", lambda _engine: report)
     assert main(["shadow", "--registry", str(path)]) == 2
     output = capsys.readouterr().out
     assert "incomplete" in output
@@ -222,19 +237,34 @@ def test_passing_shadow_review_leads_with_the_adopter_effect(
     _configure(monkeypatch, path)
     events: list[AuditEvent] = []
 
-    def suite(dsn: str) -> QualitySuiteReport:
-        assert dsn.startswith("postgresql+psycopg://reader")
+    class _FakeEngine:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+
+        def dispose(self) -> None:
+            return None
+
+    def suite(engine: object) -> QualitySuiteReport:
+        assert engine.dsn.startswith("postgresql+psycopg://reader")  # type: ignore[attr-defined]
         return _invoice_report()
 
+    class _Trail:
+        def append(self, event: AuditEvent) -> object:
+            events.append(event)
+            return object()
+
     class Targets:
-        def __init__(self, *, dsn: str) -> None:
-            assert dsn.startswith("postgresql+psycopg://reader")
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def __init__(self, *, binding: object) -> None:
+            assert binding.engine.dsn.startswith("postgresql+psycopg://reader")  # type: ignore[attr-defined]
 
         def resolve(self, **_: object) -> TargetSet:
             return TargetSet(count=1, fingerprint="targets:invoice")
 
-    monkeypatch.setattr("airflow_dq_agent.cli.run_quality_suite", suite)
-    monkeypatch.setattr("airflow_dq_agent.cli.append_event", events.append)
+    monkeypatch.setattr("airflow_dq_agent.cli.make_engine", _FakeEngine)
+    monkeypatch.setattr("airflow_dq_agent.cli.read_quality_suite", suite)
+    monkeypatch.setattr("airflow_dq_agent.cli.audit_trail_for_settings", lambda _s: _Trail())
     monkeypatch.setattr("airflow_dq_agent.cli.PostgresTargetSetResolver", Targets)
     assert main(["shadow", "--registry", str(path)]) == 1
     output = capsys.readouterr().out
@@ -277,15 +307,26 @@ def test_unresolved_targets_keep_failed_check_evidence_in_the_shadow_review(
     path = _write(tmp_path, INVOICE_REGISTRY)
     _configure(monkeypatch, path)
 
+    class _FakeEngine:
+        def dispose(self) -> None:
+            return None
+
+    class _Trail:
+        def append(self, _event: AuditEvent) -> object:
+            return object()
+
     class Targets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def __init__(self, **_: object) -> None:
             pass
 
         def resolve(self, **_: object) -> TargetSet:
             raise ValueError("private database detail")
 
-    monkeypatch.setattr("airflow_dq_agent.cli.run_quality_suite", lambda _dsn: _invoice_report())
-    monkeypatch.setattr("airflow_dq_agent.cli.append_event", lambda _event: None)
+    monkeypatch.setattr("airflow_dq_agent.cli.make_engine", lambda _dsn: _FakeEngine())
+    monkeypatch.setattr("airflow_dq_agent.cli.read_quality_suite", lambda _e: _invoice_report())
+    monkeypatch.setattr("airflow_dq_agent.cli.audit_trail_for_settings", lambda _s: _Trail())
     monkeypatch.setattr("airflow_dq_agent.cli.PostgresTargetSetResolver", Targets)
     assert main(["shadow", "--registry", str(path)]) == 1
     output = capsys.readouterr().out

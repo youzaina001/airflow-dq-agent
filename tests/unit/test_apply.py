@@ -73,6 +73,8 @@ class _RecordingEngine:
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:orders-null-v1")
 
@@ -281,6 +283,8 @@ def test_dry_run_retains_applied_steps_on_the_result(
     )
     plan = compile_remediation_plan(scoped_report, candidate, target_sets=_TargetSets())
     evaluation = evaluate_plan(plan)
+    if evaluation.audit_event_id is None:
+        evaluation = evaluation.model_copy(update={"audit_event_id": "eval-event-1"})
     monkeypatch.setattr(
         "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
     )
@@ -576,6 +580,7 @@ class _RecoveryTransaction:
 
 class _RecoveryEngine:
     def __init__(self) -> None:
+        self.url = make_url("postgresql+psycopg://dq:dq@localhost:5433/warehouse")
         self.consumed: set[str] = set()
         self.committed: dict[str, dict[str, object]] = {}
         self.fail_record_for: set[str] = set()

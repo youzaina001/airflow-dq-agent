@@ -32,6 +32,18 @@ _Avoid_: Latest configuration, current rule
 The immutable association from a quality suite report through its remediation plan, evaluation, human decision, and apply result.
 _Avoid_: Log, history
 
+**Warehouse Environment**:
+The non-secret identity of a warehouse connection derived once from its normalized connection URL (host, port with PostgreSQL default 5432, and database) and paired immutably with the engine at entry edges.
+_Avoid_: Raw DSN, credentialed URL, ad-hoc host string
+
+**Audit Root**:
+The single persisted quality-report event whose audit identity anchors every downstream Candidate Proposal, plan, evaluation, review, Human Decision, and apply result in one Audit Lineage chain.
+_Avoid_: Duplicate report trace, implicit evaluation fallback
+
+**Fail-Closed Audit**:
+The requirement that an authoritative PostgreSQL audit failure aborts before supplementary JSONL export or downstream state changes, active in both HITL mode and whenever a caller supplies an audit sink.
+_Avoid_: Best-effort audit, silent fallback to local file
+
 **Quarantine**:
 A copy of the authorized Remediation Target Set into a holding table. It is not a repair of source rows.
 _Avoid_: Fix, repair, source update

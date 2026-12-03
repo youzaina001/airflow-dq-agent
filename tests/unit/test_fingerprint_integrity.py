@@ -69,6 +69,8 @@ NOW = datetime(2026, 8, 30, tzinfo=UTC)
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:orders-null-v1")
 

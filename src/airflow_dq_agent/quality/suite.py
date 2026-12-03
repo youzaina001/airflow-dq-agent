@@ -219,6 +219,15 @@ def run_suite_on_frames(frames: Mapping[str, pl.DataFrame]) -> QualitySuiteRepor
     return report.model_copy(update={"fingerprint": report_payload_fingerprint(report)})
 
 
+def read_quality_suite(engine: Engine) -> QualitySuiteReport:
+    """Read contracted warehouse tables from an engine and evaluate the quality suite."""
+    try:
+        frames = load_frames(engine)
+    except (SQLAlchemyError, ValueError):
+        raise_read_connection_failed()
+    return run_suite_on_frames(frames)
+
+
 def run_quality_suite(
     dsn: str | None = None,
     *,
@@ -227,28 +236,40 @@ def run_quality_suite(
 ) -> QualitySuiteReport:
     """Run the suite and record its audit event.
 
+    Thin LedgerLens compatibility adapter over read_quality_suite(engine) and AuditTrail.
     A caller may supply a ready read engine and an audit sink together; the caller owns
     their lifetime. Supplying one without the other, or a DSN beside a read engine, is
     refused so nothing supplied is silently ignored. Supplying neither uses the DSN default.
     """
     supplied = _check_supplied(dsn, read_engine, audit_sink)
+    if supplied:
+        assert read_engine is not None
+        engine = read_engine
+    else:
+        try:
+            engine = make_engine(resolve_read_dsn(dsn))
+        except (SQLAlchemyError, ValueError):
+            raise_read_connection_failed()
     try:
-        engine = read_engine if read_engine is not None else make_engine(resolve_read_dsn(dsn))
-        frames = load_frames(engine)
-    except (SQLAlchemyError, ValueError):
-        raise_read_connection_failed()
-    report = run_suite_on_frames(frames)
+        report = read_quality_suite(engine)
+    finally:
+        if not supplied and hasattr(engine, "dispose"):
+            engine.dispose()
     # In HITL mode this is a required Postgres audit write; shadow mode retains the
     # supplementary JSONL event only.  Either way per-check samples never leave the
-    # quality process for durable audit.  A supplied sink is always written.
+    # quality process for durable audit.  A supplied sink is always written, and its
+    # failure propagates before the JSONL mirror.
     from airflow_dq_agent.config import get_settings
-    from airflow_dq_agent.traces import record_quality_report
+    from airflow_dq_agent.traces.writer import AuditTrail, audit_trail_for_settings
 
+    settings = get_settings()
     if supplied:
-        event = record_quality_report(report, audit_sink=audit_sink)
+        trail = AuditTrail(
+            postgres=audit_sink, jsonl_dir=settings.traces_dir, require_postgres=True
+        )
     else:
-        event = record_quality_report(report, dsn=get_settings().audit_dsn)
-    return report.model_copy(update={"audit_event_id": event.event_id})
+        trail = audit_trail_for_settings(settings, audit_dsn=settings.audit_dsn)
+    return trail.record_report(report).report
 
 
 def _check_supplied(

@@ -34,6 +34,8 @@ from airflow_dq_agent.traces.lineage import decision_event, quality_report_event
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:orders-null-v1")
 

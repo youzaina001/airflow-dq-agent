@@ -36,14 +36,11 @@ from airflow_dq_agent.planning.integrity import (
     verify_plan_integrity,
     verify_report_integrity,
 )
-from airflow_dq_agent.planning.integrity import (
-    warehouse_environment_id as environment_id_from_dsn,
-)
 from airflow_dq_agent.planning.policy_snapshot import verify_policy_snapshot
 from airflow_dq_agent.planning.targets import PostgresTargetSetResolver
 from airflow_dq_agent.traces.lineage import apply_result_event
 from airflow_dq_agent.traces.writer import JsonlAuditSink, append_event
-from airflow_dq_agent.warehouse.db import make_engine
+from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
 
 logger = logging.getLogger(__name__)
 
@@ -83,35 +80,30 @@ class ApplyResult(BaseModel):
     steps: list[AppliedStep] = Field(default_factory=list)
 
 
-def _resolve_apply_warehouse_environment_id(
+def _resolve_apply_binding(
     *,
-    warehouse_environment_id: str | None,
-    dsn: str | None,
+    binding: WarehouseBinding | None,
     engine: Engine | None,
-) -> str:
-    if warehouse_environment_id is not None:
-        return warehouse_environment_id
-    if dsn is not None:
-        return environment_id_from_dsn(dsn)
-    url = getattr(engine, "url", None) if engine is not None else None
-    if url is not None:
-        return environment_id_from_dsn(str(url))
-    settings = get_settings()
-    return environment_id_from_dsn(settings.apply_dsn or settings.warehouse_dsn)
+    dsn: str | None,
+) -> WarehouseBinding:
+    if sum(value is not None for value in (binding, engine, dsn)) > 1:
+        raise ValueError("apply_plan accepts one of binding, engine, or dsn")
+    if binding is not None:
+        return binding
+    if engine is not None:
+        return WarehouseBinding(engine)
+    return WarehouseBinding(make_engine(dsn or get_settings().apply_dsn))
 
 
 def _require_apply_warehouse_environment(
     plan: RemediationPlan,
     admission: ApplyAdmission,
     *,
+    binding: WarehouseBinding,
     warehouse_environment_id: str | None,
-    dsn: str | None,
-    engine: Engine | None,
 ) -> None:
-    applied = _resolve_apply_warehouse_environment_id(
-        warehouse_environment_id=warehouse_environment_id,
-        dsn=dsn,
-        engine=engine,
+    applied = (
+        warehouse_environment_id if warehouse_environment_id is not None else binding.environment_id
     )
     if applied != plan.warehouse_environment_id or applied != admission.warehouse_environment_id:
         raise PermissionError(
@@ -412,6 +404,7 @@ def apply_plan(
     *,
     report: QualitySuiteReport,
     dry_run: bool = True,
+    binding: WarehouseBinding | None = None,
     engine: Engine | None = None,
     dsn: str | None = None,
     warehouse_environment_id: str | None = None,
@@ -428,20 +421,24 @@ def apply_plan(
     A timestamp sampled before that transaction does not authorize a later write.
     """
     applied_at = _read_apply_clock(clock, now)
+    if sum(value is not None for value in (binding, engine, dsn)) > 1:
+        raise ValueError("apply_plan accepts one of binding, engine, or dsn")
     if dry_run:
         _require_dry_run(plan, evaluation, report=report)
     else:
         if admission is None:
             raise PermissionError("Refusing apply: mutation requires an apply admission")
         _require_plan_admission(plan, evaluation, admission, report=report)
+    resolved_binding = _resolve_apply_binding(binding=binding, engine=engine, dsn=dsn)
+    if not dry_run:
+        assert admission is not None
         _require_apply_warehouse_environment(
             plan,
             admission,
+            binding=resolved_binding,
             warehouse_environment_id=warehouse_environment_id,
-            dsn=dsn,
-            engine=engine,
         )
-    database = engine or make_engine(dsn or get_settings().apply_dsn)
+    database = resolved_binding.engine
     if not dry_run:
         assert admission is not None
         if applied_at > admission.expires_at:
@@ -459,7 +456,7 @@ def apply_plan(
             raise PermissionError("Refusing apply: apply admission has expired")
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
-    resolver = PostgresTargetSetResolver(engine=database)
+    resolver = PostgresTargetSetResolver(binding=resolved_binding)
     result = ApplyResult(
         run_id=resolved_run_id,
         dry_run=dry_run,

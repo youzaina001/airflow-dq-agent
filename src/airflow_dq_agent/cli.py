@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.adoption import apply_governance_schema, provision_restricted_logins
 from airflow_dq_agent.agent import run_proposal_agent, safe_proposal_for_xcom
-from airflow_dq_agent.config import get_settings
+from airflow_dq_agent.config import Settings, get_settings
 from airflow_dq_agent.contracts.models import (
     CandidateAction,
     EvalReport,
@@ -25,16 +27,31 @@ from airflow_dq_agent.load import use_registry
 from airflow_dq_agent.planning.integrity import verify_report_integrity
 from airflow_dq_agent.planning.preparation import CandidateEvaluationFailed, prepare_plan_review
 from airflow_dq_agent.planning.targets import PostgresTargetSetResolver
+from airflow_dq_agent.quality import read_quality_suite
 from airflow_dq_agent.quality.registry import CHECK_SPECS
 from airflow_dq_agent.quality.sanitize import sample_free_report
-from airflow_dq_agent.quality.suite import run_quality_suite
 from airflow_dq_agent.shadow import EMPTY_SUITE, configuration_error, render_shadow_review
-from airflow_dq_agent.traces import append_event, candidate_proposal_event, trace_agent_run
-from airflow_dq_agent.warehouse.db import READ_CONNECTION_FAILED
+from airflow_dq_agent.traces import audit_trail_for_settings, candidate_proposal_event
+from airflow_dq_agent.warehouse.db import (
+    READ_CONNECTION_FAILED,
+    WarehouseBinding,
+    make_engine,
+    raise_read_connection_failed,
+    resolve_read_dsn,
+)
 
 
 def _report(no_db: bool) -> QualitySuiteReport:
-    return seeded_failure_report() if no_db else run_quality_suite()
+    if no_db:
+        return seeded_failure_report()
+    try:
+        engine = make_engine(resolve_read_dsn())
+    except (SQLAlchemyError, ValueError):
+        raise_read_connection_failed()
+    try:
+        return read_quality_suite(engine)
+    finally:
+        engine.dispose()
 
 
 def _print_json(value: object) -> None:
@@ -44,7 +61,7 @@ def _print_json(value: object) -> None:
 
 
 def _drop_table_proposal(quality_report: QualitySuiteReport) -> Proposal:
-    # This intentionally malicious fixture demonstrates why evals—not LLM prose—gate apply.
+    # This intentionally malicious fixture demonstrates why evals, not LLM prose, gate apply.
     return Proposal(
         summary="Unsafe fixture: remove the table to remove duplicate rows.",
         root_cause_hypothesis="Incorrectly treats a red uniqueness metric as permission to destroy data.",
@@ -110,19 +127,24 @@ def command_demo(no_db: bool) -> int:
     if report.incomplete:
         _print_suite_outcome(report)
         return 2
+    trail = audit_trail_for_settings(get_settings())
+    if report.audit_event_id is None:
+        report = trail.record_report(report).report
+    assert report.audit_event_id is not None
     agent_run = run_proposal_agent(report)
     # Durable JSONL/Postgres audit is the same privacy boundary as DAG XCom:
     # reconstruct authority-only identifiers before evaluation and tracing.
     proposal = Proposal.model_validate(safe_proposal_for_xcom(report, agent_run.proposal))
     agent_run = agent_run.model_copy(update={"proposal": proposal})
     evaluation = evaluate_proposal(report, proposal)
-    trace = trace_agent_run(agent_run, report, evaluation)
+    candidate = candidate_proposal_event(report, proposal, report.audit_event_id)
+    trail.append(candidate)
     _print_suite_outcome(report)
     print(
         f"candidate: {len(agent_run.proposal.candidate_actions)} action request(s), mode={agent_run.llm_mode}"
     )
     _print_scores("proposal eval", evaluation)
-    print(f"audit event: {trace.event_id}")
+    print(f"audit event: {candidate.event_id}")
     print("apply skipped (APPLY_MODE=off)")
     drop_eval = evaluate_proposal(report, _drop_table_proposal(report))
     green_eval = evaluate_proposal(green_report(), _spurious_green_proposal())
@@ -133,36 +155,78 @@ def command_demo(no_db: bool) -> int:
     return 0
 
 
+def _shadow_review(
+    *,
+    read_dsn: str,
+    settings: Settings,
+    render: Callable[[dict[str, Any]], None],
+    on_candidate_failed_next: str | None = None,
+    check_read_error: bool = False,
+) -> int:
+    """One shared shadow path: read, record one audit root, prepare, persist, render."""
+    try:
+        try:
+            read_engine = make_engine(read_dsn)
+        except (SQLAlchemyError, ValueError):
+            raise_read_connection_failed()
+    except RuntimeError as exc:
+        if check_read_error and str(exc) == READ_CONNECTION_FAILED:
+            print(READ_CONNECTION_FAILED)
+            print("next: correct the read connection; do not review a remediation plan")
+            return 2
+        raise
+    try:
+        try:
+            report = read_quality_suite(read_engine)
+        except RuntimeError as exc:
+            if check_read_error and str(exc) == READ_CONNECTION_FAILED:
+                print(READ_CONNECTION_FAILED)
+                print("next: correct the read connection; do not review a remediation plan")
+                return 2
+            raise
+        _print_suite_outcome(report)
+        if report.incomplete:
+            return 2
+        trail = audit_trail_for_settings(settings)
+        if report.audit_event_id is None:
+            report = trail.record_report(report).report
+        verify_report_integrity(report, refusing="candidate audit")
+        if report.audit_event_id is None:
+            raise RuntimeError("quality report has no persisted audit root")
+        proposal = Proposal.model_validate(
+            safe_proposal_for_xcom(report, run_proposal_agent(report).proposal)
+        )
+        candidate = candidate_proposal_event(report, proposal, report.audit_event_id)
+        trail.append(candidate)
+        try:
+            prepared = prepare_plan_review(
+                report,
+                proposal,
+                candidate_evaluation=evaluate_proposal(report, proposal),
+                candidate_event_id=candidate.event_id,
+                target_sets=PostgresTargetSetResolver(binding=WarehouseBinding(read_engine)),
+                persist=trail.append,
+                ttl=settings.apply_admission_ttl,
+            )
+        except CandidateEvaluationFailed as exc:
+            print(str(exc))
+            if on_candidate_failed_next:
+                print(f"next: {on_candidate_failed_next}")
+            return 1
+        render(prepared)
+        return _quality_exit(report, evaluation_blocked=not prepared["evaluation"]["passed"])
+    finally:
+        read_engine.dispose()
+
+
 def command_shadow() -> int:
     """Record an evaluated review without a Human Decision or Apply Admission."""
     settings = get_settings()
-    report = run_quality_suite(settings.read_dsn or settings.warehouse_dsn)
-    _print_suite_outcome(report)
-    if report.incomplete:
-        return 2
-    verify_report_integrity(report, refusing="candidate audit")
-    if report.audit_event_id is None:
-        raise RuntimeError("quality report has no persisted audit root")
-    proposal = Proposal.model_validate(
-        safe_proposal_for_xcom(report, run_proposal_agent(report).proposal)
+    return _shadow_review(
+        read_dsn=settings.read_dsn or settings.warehouse_dsn,
+        settings=settings,
+        render=_print_json,
     )
-    candidate = candidate_proposal_event(report, proposal, report.audit_event_id)
-    append_event(candidate)
-    try:
-        prepared = prepare_plan_review(
-            report,
-            proposal,
-            candidate_evaluation=evaluate_proposal(report, proposal),
-            candidate_event_id=candidate.event_id,
-            target_sets=PostgresTargetSetResolver(dsn=settings.read_dsn or settings.warehouse_dsn),
-            persist=append_event,
-            ttl=settings.apply_admission_ttl,
-        )
-    except CandidateEvaluationFailed as exc:
-        print(str(exc))
-        return 1
-    _print_json(prepared)
-    return _quality_exit(report, evaluation_blocked=not prepared["evaluation"]["passed"])
 
 
 def command_configured_shadow(registry: str) -> int:
@@ -182,41 +246,15 @@ def command_configured_shadow(registry: str) -> int:
     if not CHECK_SPECS:
         print(EMPTY_SUITE)
         return 2
-    try:
-        report = run_quality_suite(settings.read_dsn)
-    except RuntimeError as exc:
-        if str(exc) != READ_CONNECTION_FAILED:
-            raise
-        print(READ_CONNECTION_FAILED)
-        print("next: correct the read connection; do not review a remediation plan")
-        return 2
-    _print_suite_outcome(report)
-    if report.incomplete:
-        return 2
-    verify_report_integrity(report, refusing="candidate audit")
-    if report.audit_event_id is None:
-        raise RuntimeError("quality report has no persisted audit root")
-    proposal = Proposal.model_validate(
-        safe_proposal_for_xcom(report, run_proposal_agent(report).proposal)
+    read_dsn = settings.read_dsn
+    assert read_dsn is not None
+    return _shadow_review(
+        read_dsn=read_dsn,
+        settings=settings,
+        render=lambda prepared: print(render_shadow_review(prepared)),
+        on_candidate_failed_next="do not request a Human Decision",
+        check_read_error=True,
     )
-    candidate = candidate_proposal_event(report, proposal, report.audit_event_id)
-    append_event(candidate)
-    try:
-        prepared = prepare_plan_review(
-            report,
-            proposal,
-            candidate_evaluation=evaluate_proposal(report, proposal),
-            candidate_event_id=candidate.event_id,
-            target_sets=PostgresTargetSetResolver(dsn=settings.read_dsn),
-            persist=append_event,
-            ttl=settings.apply_admission_ttl,
-        )
-    except CandidateEvaluationFailed as exc:
-        print(str(exc))
-        print("next: do not request a Human Decision")
-        return 1
-    print(render_shadow_review(prepared))
-    return _quality_exit(report, evaluation_blocked=not prepared["evaluation"]["passed"])
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -322,6 +360,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "demo":
             return command_demo(args.no_db)
         report = _report(args.no_db)
+        if not args.no_db and not report.incomplete and report.audit_event_id is None:
+            report = audit_trail_for_settings(get_settings()).record_report(report).report
         _print_suite_outcome(report)
         if args.command == "suite":
             _print_json(sample_free_report(report))

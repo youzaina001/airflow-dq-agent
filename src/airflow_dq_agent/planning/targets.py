@@ -10,8 +10,7 @@ from sqlalchemy.engine import Connection, Engine
 from airflow_dq_agent.action_definitions import get_governed_action
 from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
 from airflow_dq_agent.contracts.models import ExecutablePlanItem, TargetSet
-from airflow_dq_agent.planning.integrity import warehouse_environment_id
-from airflow_dq_agent.warehouse.db import make_engine
+from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
 
 
 def _fingerprint_target_rows(table: str, rows: list[tuple[Any, ...]]) -> str:
@@ -22,12 +21,28 @@ def _fingerprint_target_rows(table: str, rows: list[tuple[Any, ...]]) -> str:
 class PostgresTargetSetResolver:
     """Read controlled targets at compile time and lock/recheck them at apply time."""
 
-    def __init__(self, *, engine: Engine | None = None, dsn: str | None = None) -> None:
-        self._engine = engine or make_engine(dsn)
+    def __init__(
+        self,
+        binding: WarehouseBinding | None = None,
+        *,
+        engine: Engine | None = None,
+        dsn: str | None = None,
+    ) -> None:
+        if sum(value is not None for value in (binding, engine, dsn)) > 1:
+            raise ValueError("PostgresTargetSetResolver accepts one of binding, engine, or dsn")
+        self._binding = (
+            binding
+            if binding is not None
+            else WarehouseBinding(engine if engine is not None else make_engine(dsn))
+        )
+
+    @property
+    def binding(self) -> WarehouseBinding:
+        return self._binding
 
     @property
     def warehouse_environment_id(self) -> str:
-        return warehouse_environment_id(str(self._engine.url))
+        return self._binding.environment_id
 
     def resolve(
         self,
@@ -43,7 +58,7 @@ class PostgresTargetSetResolver:
         rendered = get_governed_action(action_id).render(
             table=table, params=params, run_id="target-set"
         )
-        with self._engine.connect() as connection:
+        with self._binding.engine.connect() as connection:
             return self._select(connection, rendered.target_sql, rendered.target_params, table)
 
     def lock_and_resolve(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet:
