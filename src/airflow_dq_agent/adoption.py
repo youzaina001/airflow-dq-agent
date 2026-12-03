@@ -41,11 +41,17 @@ class RestrictedCredentials:
 
 
 def login_dsn(admin_dsn: str, *, user: str, password: str) -> str:
-    """Rewrite a DSN to a login role without changing host/database identity."""
-    return (
-        make_url(admin_dsn)
-        .set(username=user, password=password)
-        .render_as_string(hide_password=False)
+    """Rewrite a DSN to a login role without changing host/database identity.
+
+    Any ``user``/``password`` query parameters on the admin DSN are stripped so
+    credentials in the query string never leak into the restricted login DSN.
+    """
+    url = make_url(admin_dsn)
+    cleaned_query = {
+        key: value for key, value in url.query.items() if key.lower() not in {"user", "password"}
+    }
+    return url.set(username=user, password=password, query=cleaned_query).render_as_string(
+        hide_password=False
     )
 
 

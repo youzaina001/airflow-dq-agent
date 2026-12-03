@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -305,57 +304,12 @@ def _render_dedupe(
     return _quarantine_step(action, contract, where, run_id=run_id)
 
 
-def _coerce_fill_value(contract: TableContract, column: str, value: Any) -> Any:
-    dtype = contract.column(column).dtype
-    if dtype == "int64":
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise ValueError(f"{contract.table}.{column} requires an int64 fill_value")
-        return value
-    if dtype == "float64":
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            raise ValueError(f"{contract.table}.{column} requires a float64 fill_value")
-        return float(value)
-    if dtype == "utf8":
-        if not isinstance(value, str):
-            raise ValueError(f"{contract.table}.{column} requires a utf8 fill_value")
-        return value
-    if dtype == "bool":
-        if not isinstance(value, bool):
-            raise ValueError(f"{contract.table}.{column} requires a bool fill_value")
-        return value
-    if dtype == "date":
-        if isinstance(value, datetime):
-            raise ValueError(f"{contract.table}.{column} requires a date fill_value")
-        if isinstance(value, date):
-            return value
-        if isinstance(value, str):
-            try:
-                return date.fromisoformat(value)
-            except ValueError as exc:
-                raise ValueError(
-                    f"{contract.table}.{column} requires an ISO date fill_value"
-                ) from exc
-        raise ValueError(f"{contract.table}.{column} requires a date fill_value")
-    if dtype == "datetime":
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, str):
-            try:
-                return datetime.fromisoformat(value)
-            except ValueError as exc:
-                raise ValueError(
-                    f"{contract.table}.{column} requires an ISO datetime fill_value"
-                ) from exc
-        raise ValueError(f"{contract.table}.{column} requires a datetime fill_value")
-    raise ValueError(f"Unsupported contract dtype {dtype!r}")
-
-
 def _render_null_fill(
     action: RemediationAction, contract: TableContract, params: dict[str, Any], _: str
 ) -> RenderedStep:
     column_name = str(params["column"])
     column = _quote(column_name)
-    fill_value = _coerce_fill_value(contract, column_name, params["fill_value"])
+    fill_value = contract.coerce_column_value(column_name, params["fill_value"])
     table = _qualified(contract)
     pk = _quote(_single_pk(contract))
     return RenderedStep(

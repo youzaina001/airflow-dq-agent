@@ -362,7 +362,7 @@ or seeded row values while proposal, compilation, and evaluation still pass.
 ```text
 src/airflow_dq_agent/
   contracts/             # table, check-result, proposal, and remediation contracts
-  quality/               # deterministic Polars/Pandera quality suite
+  quality/               # deterministic Polars quality suite
   catalog/               # transport-free catalog plus empty FastMCP adapter
   agent/                 # stub, replay, and opt-in read-only live proposal paths
   evals/                 # deterministic proposal scorers and gates

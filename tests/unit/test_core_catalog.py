@@ -26,3 +26,21 @@ def test_fresh_core_import_has_empty_catalogs() -> None:
         text=True,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_fresh_core_import_has_empty_lineage_and_no_fk_neighbors() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from airflow_dq_agent.lineage.graph import LINEAGE, get_lineage; "
+                "assert LINEAGE.edges == [], LINEAGE.edges; "
+                "assert get_lineage('fact_orders') == {'upstream': [], 'downstream': []}"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

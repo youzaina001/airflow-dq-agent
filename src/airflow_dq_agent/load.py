@@ -15,6 +15,7 @@ from airflow_dq_agent.contracts.tables import (
     get_table_contract,
     register_contract,
 )
+from airflow_dq_agent.lineage.graph import clear_lineage
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckSpec, register_check
 
 
@@ -98,4 +99,5 @@ def use_registry(path: str | Path) -> None:
     """Replace in-process catalogs with the one selected registry file."""
     TABLE_CONTRACTS.clear()
     CHECK_SPECS.clear()
+    clear_lineage()
     load_registry(path)

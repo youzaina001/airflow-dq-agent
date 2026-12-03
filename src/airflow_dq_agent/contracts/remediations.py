@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 
 from airflow_dq_agent.contracts.models import DestructiveRank
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, get_table_contract
@@ -21,6 +21,10 @@ class RemediationAction(BaseModel):
     allowed_tables: frozenset[str] | None = None
     preview_sql: str
     notes: str = ""
+
+    @field_serializer("allowed_tables", when_used="json")
+    def serialize_allowed_tables(self, value: frozenset[str] | None) -> list[str] | None:
+        return sorted(value) if value is not None else None
 
 
 def validate_common_params(

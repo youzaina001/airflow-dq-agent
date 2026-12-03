@@ -56,6 +56,37 @@ def test_fresh_mcp_server_does_not_load_demo_and_leaves_catalogs_empty() -> None
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+def test_fresh_demo_catalog_exposes_pipeline_and_contract_fk_lineage() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from airflow_dq_agent.demo import register_demo; "
+                "register_demo(); "
+                "from airflow_dq_agent.lineage.graph import LINEAGE, get_lineage; "
+                "kinds = {(e.source, e.target) for e in LINEAGE.edges if e.kind == 'pipeline'}; "
+                "assert ('stg_shop_orders', 'fact_orders') in kinds; "
+                "assert ('stg_shop_items', 'fact_order_items') in kinds; "
+                "assert ('stg_subjects', 'dim_patient') in kinds; "
+                "orders = get_lineage('fact_orders'); "
+                "assert 'stg_shop_orders' in orders['upstream']; "
+                "assert 'dim_customer' in orders['upstream']; "
+                "assert 'fact_order_items' in orders['downstream']; "
+                "items = get_lineage('fact_order_items'); "
+                "assert 'stg_shop_items' in items['upstream']; "
+                "assert 'fact_orders' in items['upstream']; "
+                "assert 'dim_product' in items['upstream']; "
+                "assert 'stg_subjects' in get_lineage('dim_patient')['upstream']"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_makefile_and_compose_start_demo_catalog() -> None:
     makefile = (_ROOT / "Makefile").read_text()
     compose = (_ROOT / "docker-compose.yaml").read_text()

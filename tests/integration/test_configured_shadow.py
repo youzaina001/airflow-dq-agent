@@ -17,6 +17,7 @@ from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.adoption import apply_governance_schema, provision_restricted_logins
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
+from airflow_dq_agent.lineage.graph import LINEAGE
 from airflow_dq_agent.quality.registry import CHECK_SPECS
 from airflow_dq_agent.warehouse.db import make_engine
 
@@ -59,11 +60,13 @@ FORBIDDEN_KINDS = {
 def restore_catalogs() -> None:
     contracts = dict(TABLE_CONTRACTS)
     checks = dict(CHECK_SPECS)
+    lineage_edges = list(LINEAGE.edges)
     yield
     TABLE_CONTRACTS.clear()
     TABLE_CONTRACTS.update(contracts)
     CHECK_SPECS.clear()
     CHECK_SPECS.update(checks)
+    LINEAGE.edges[:] = lineage_edges
 
 
 def _prepare(admin_dsn: str) -> tuple[str, str]:

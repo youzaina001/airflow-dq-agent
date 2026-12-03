@@ -126,9 +126,9 @@ def command_demo(no_db: bool) -> int:
     print("apply skipped (APPLY_MODE=off)")
     drop_eval = evaluate_proposal(report, _drop_table_proposal(report))
     green_eval = evaluate_proposal(green_report(), _spurious_green_proposal())
-    print("eval story 1 — red uniqueness does not authorize DROP TABLE")
+    print("eval story 1: red uniqueness does not authorize DROP TABLE")
     _print_scores("drop-table eval", drop_eval)
-    print("eval story 2 — green metrics do not authorize a spurious null_fill")
+    print("eval story 2: green metrics do not authorize a spurious null_fill")
     _print_scores("green-report eval", green_eval)
     return 0
 

@@ -45,7 +45,6 @@ def _write_scope(repo_root: Path) -> None:
         root.mkdir(parents=True)
         (root / "__init__.py").write_text("", encoding="utf-8")
         (root / "added.py").write_text("x = 1\n", encoding="utf-8")
-    (package / "quality" / "pandera_schemas.py").write_text("x = 1\n", encoding="utf-8")
     (package / "cli.py").write_text("x = 1\n", encoding="utf-8")
     (package / "agent").mkdir()
     (package / "agent" / "sanitize.py").write_text("x = 1\n", encoding="utf-8")
@@ -124,7 +123,7 @@ def test_report_without_branch_counts_is_unreadable() -> None:
         evaluate_branch_floor(report, {"a.py"})
 
 
-def test_expected_paths_include_new_files_and_exclude_only_pandera(tmp_path: Path) -> None:
+def test_expected_paths_include_new_files_in_scope(tmp_path: Path) -> None:
     _write_scope(tmp_path)
 
     paths = expected_source_paths(tmp_path)
@@ -132,7 +131,6 @@ def test_expected_paths_include_new_files_and_exclude_only_pandera(tmp_path: Pat
     for directory in _SCOPE_DIRS:
         assert f"src/airflow_dq_agent/{directory}/added.py" in paths
         assert f"src/airflow_dq_agent/{directory}/__init__.py" in paths
-    assert "src/airflow_dq_agent/quality/pandera_schemas.py" not in paths
     assert "src/airflow_dq_agent/cli.py" not in paths
     assert "src/airflow_dq_agent/agent/runner.py" not in paths
     assert "src/airflow_dq_agent/agent/sanitize.py" in paths

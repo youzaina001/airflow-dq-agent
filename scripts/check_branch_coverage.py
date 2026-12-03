@@ -8,9 +8,8 @@ import json
 import sys
 from pathlib import Path
 
-# Repo-relative paths. New modules under the scope directories count; pandera does not.
+# Repo-relative paths. New modules under the scope directories count.
 _SCOPE_DIRS = ("planning", "apply", "contracts", "quality", "traces", "evals")
-_EXCLUDED = frozenset({"src/airflow_dq_agent/quality/pandera_schemas.py"})
 _EXTRA_FILES = (
     "src/airflow_dq_agent/action_definitions.py",
     "src/airflow_dq_agent/check_policy.py",
@@ -36,8 +35,7 @@ def expected_source_paths(repo_root: Path) -> set[str]:
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
             relative = path.relative_to(repo_root).as_posix()
-            if relative not in _EXCLUDED:
-                found.add(relative)
+            found.add(relative)
     for relative in _EXTRA_FILES:
         if not (repo_root / relative).is_file():
             raise BranchCoverageError(f"missing scope file: {relative}")
