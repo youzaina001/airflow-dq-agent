@@ -13,6 +13,7 @@ from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import AuditEvent, CheckStatus, QualitySuiteReport, TargetSet
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.demo import seeded_failure_report
+from airflow_dq_agent.lineage.graph import LINEAGE
 from airflow_dq_agent.quality import run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS
 from airflow_dq_agent.warehouse.db import READ_CONNECTION_FAILED
@@ -52,11 +53,13 @@ checks:
 def restore_catalogs() -> None:
     contracts = dict(TABLE_CONTRACTS)
     checks = dict(CHECK_SPECS)
+    lineage_edges = list(LINEAGE.edges)
     yield
     TABLE_CONTRACTS.clear()
     TABLE_CONTRACTS.update(contracts)
     CHECK_SPECS.clear()
     CHECK_SPECS.update(checks)
+    LINEAGE.edges[:] = lineage_edges
 
 
 def _write(tmp_path: Path, body: str) -> Path:

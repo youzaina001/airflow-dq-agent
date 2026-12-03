@@ -1,8 +1,18 @@
-"""Static lineage for the synthetic warehouse. Enough for citations; not a real catalog crawler."""
+"""Lineage for the warehouse: contract-derived FK edges plus optional registered pipeline edges.
+
+Foreign-key lineage is derived from TABLE_CONTRACTS at read time, so adopter
+registries get correct neighbors without registering edges. Registered pipeline
+edges (for example the demo staging-to-warehouse edges) are appended on top and
+are the only edges a bare core import does not have.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pydantic import BaseModel, Field
+
+from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 
 
 class LineageEdge(BaseModel):
@@ -17,30 +27,44 @@ class LineageGraph(BaseModel):
 
     def upstream(self, table: str) -> list[str]:
         key = table.split(".")[-1]
-        return [e.source for e in self.edges if e.target == key]
+        return list(dict.fromkeys(e.source for e in self.edges if e.target == key))
 
     def downstream(self, table: str) -> list[str]:
         key = table.split(".")[-1]
-        return [e.target for e in self.edges if e.source == key]
+        return list(dict.fromkeys(e.target for e in self.edges if e.source == key))
 
     def neighbors(self, table: str) -> dict[str, list[str]]:
         return {"upstream": self.upstream(table), "downstream": self.downstream(table)}
 
 
-LINEAGE = LineageGraph(
-    edges=[
-        LineageEdge(source="stg_shop_orders", target="fact_orders", kind="pipeline"),
-        LineageEdge(source="stg_shop_items", target="fact_order_items", kind="pipeline"),
-        LineageEdge(source="stg_subjects", target="dim_patient", kind="pipeline"),
-        LineageEdge(source="dim_customer", target="fact_orders", kind="fk"),
-        LineageEdge(source="fact_orders", target="fact_order_items", kind="fk"),
-        LineageEdge(source="dim_product", target="fact_order_items", kind="fk"),
-        LineageEdge(source="dim_site", target="dim_patient", kind="fk"),
-        LineageEdge(source="dim_patient", target="fact_visits", kind="fk"),
-        LineageEdge(source="dim_patient", target="fact_adverse_events", kind="fk"),
-    ]
-)
+LINEAGE = LineageGraph()
+
+
+def register_lineage_edges(edges: Sequence[LineageEdge]) -> None:
+    """Append registered edges that are not already present, preserving order."""
+    for edge in edges:
+        if edge not in LINEAGE.edges:
+            LINEAGE.edges.append(edge)
+
+
+def clear_lineage() -> None:
+    """Drop all registered pipeline edges; contract-derived FK edges remain."""
+    LINEAGE.edges.clear()
+
+
+def _contract_fk_edges() -> list[LineageEdge]:
+    edges: list[LineageEdge] = []
+    for contract in TABLE_CONTRACTS.values():
+        for _column, ref_table, _ref_column in contract.foreign_keys:
+            edges.append(
+                LineageEdge(
+                    source=ref_table.split(".")[-1],
+                    target=contract.table.split(".")[-1],
+                    kind="fk",
+                )
+            )
+    return edges
 
 
 def get_lineage(table: str) -> dict[str, list[str]]:
-    return LINEAGE.neighbors(table)
+    return LineageGraph(edges=[*LINEAGE.edges, *_contract_fk_edges()]).neighbors(table)

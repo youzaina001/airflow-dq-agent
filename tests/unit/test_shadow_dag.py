@@ -17,6 +17,7 @@ from tests.settings_isolation import use_settings_without_dotenv
 from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import AuditEvent, QualitySuiteReport, TargetSet
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
+from airflow_dq_agent.lineage.graph import LINEAGE
 from airflow_dq_agent.quality import run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS
 
@@ -57,11 +58,13 @@ checks:
 def restore_catalogs() -> None:
     contracts = dict(TABLE_CONTRACTS)
     checks = dict(CHECK_SPECS)
+    lineage_edges = list(LINEAGE.edges)
     yield
     TABLE_CONTRACTS.clear()
     TABLE_CONTRACTS.update(contracts)
     CHECK_SPECS.clear()
     CHECK_SPECS.update(checks)
+    LINEAGE.edges[:] = lineage_edges
 
 
 def _stub_airflow(monkeypatch: pytest.MonkeyPatch) -> dict[str, Callable[..., Any]]:

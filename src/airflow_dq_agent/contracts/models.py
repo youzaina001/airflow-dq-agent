@@ -42,28 +42,6 @@ RANK_WEIGHT: dict[DestructiveRank, float] = {
     DestructiveRank.CRITICAL: 1.0,
 }
 
-FORBIDDEN_SQL_TOKENS = (
-    "DROP",
-    "TRUNCATE",
-    "ALTER",
-    "GRANT",
-    "REVOKE",
-    "COPY",
-    "EXECUTE",
-    "CALL",
-    "DO ",
-    "VACUUM",
-    "CLUSTER",
-    "REINDEX",
-    "CREATE USER",
-    "CREATE ROLE",
-    "LOAD ",
-    "LO_IMPORT",
-    "PG_READ_FILE",
-    "PG_WRITE_FILE",
-    "DBLINK",
-)
-
 
 class CheckResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -143,42 +121,6 @@ class QualitySuiteReport(BaseModel):
             if check.check_id == check_id:
                 return check
         return None
-
-
-class Citation(BaseModel):
-    """A proposal must point at a real check + contract, not a vibe."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    check_id: str
-    contract_id: str
-    evidence: str = Field(min_length=1)
-
-
-class RemediationStep(BaseModel):
-    """One allow-listed action. `sql_preview` is for humans; apply re-renders from action_id."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    action_id: str
-    table: str
-    params: dict[str, Any] = Field(default_factory=dict)
-    estimated_rows: int | None = None
-    reversible: bool = False
-    destructive_rank: DestructiveRank = DestructiveRank.LOW
-    rationale: str
-    sql_preview: str = Field(
-        default="",
-        description="Human-readable preview. Never executed. Apply binds the template.",
-    )
-
-    @field_validator("action_id")
-    @classmethod
-    def action_id_slug(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned or any(ch.isspace() for ch in cleaned):
-            raise ValueError("action_id must be a non-empty slug")
-        return cleaned
 
 
 class QualityEvidence(BaseModel):

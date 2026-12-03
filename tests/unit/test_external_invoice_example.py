@@ -107,6 +107,29 @@ def test_restricted_login_dsn_keeps_warehouse_identity_without_secrets() -> None
     assert "secret" not in warehouse_environment_id(read)
 
 
+def test_login_dsn_strips_user_and_password_query_params() -> None:
+    from sqlalchemy.engine import make_url
+
+    from airflow_dq_agent.adoption import login_dsn
+
+    admin = (
+        "postgresql+psycopg://dq:owner-secret@db.example:5432/warehouse"
+        "?user=leaked-user&password=leaked-pass&USER=upper-user&user=a&user=b"
+        "&sslmode=require"
+    )
+    dsn = login_dsn(admin, user="dq_read_login", password="read-secret")
+
+    query = make_url(dsn).query
+    assert not any(key.lower() in {"user", "password"} for key in query)
+    assert "leaked-user" not in dsn
+    assert "leaked-pass" not in dsn
+    assert "upper-user" not in dsn
+    assert query["sslmode"] == "require"
+    assert make_url(dsn).username == "dq_read_login"
+    assert make_url(dsn).password == "read-secret"
+    assert warehouse_environment_id(dsn) == "db.example:5432/warehouse"
+
+
 def test_apply_target_recheck_does_not_require_row_lock_privilege() -> None:
     item = ExecutablePlanItem(
         item_id="lock-share",

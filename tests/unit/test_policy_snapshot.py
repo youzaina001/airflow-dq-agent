@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -164,6 +166,35 @@ print(json.dumps({"compiler_loaded": loaded}))
         check=True,
     )
     assert '"compiler_loaded": false' in proc.stdout
+
+
+def test_policy_snapshot_fingerprint_is_deterministic_across_hash_seeds() -> None:
+    code = """
+import json
+from airflow_dq_agent.demo import register_demo
+register_demo()
+from airflow_dq_agent.planning.policy_snapshot import policy_snapshot_fingerprint
+from airflow_dq_agent.quality.registry import CHECK_SPECS
+specs = list(CHECK_SPECS.values())
+actions = ("dedupe_keep_min_pk", "quarantine_orphans", "null_fill")
+print(json.dumps({action: policy_snapshot_fingerprint(specs, action) for action in actions}))
+"""
+    digests: dict[str, str] = {}
+    for seed in ("1", "2", "3", "42"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        seed_digests = json.loads(proc.stdout.strip().splitlines()[-1])
+        for action_id, digest in seed_digests.items():
+            assert digests.setdefault(action_id, digest) == digest, (
+                f"{action_id} fingerprint drifted under PYTHONHASHSEED={seed}"
+            )
+    assert set(digests) == {"dedupe_keep_min_pk", "quarantine_orphans", "null_fill"}
 
 
 def test_referenced_contract_drift_changes_orphan_snapshot_and_blocks_reuse(

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from datetime import date, datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -29,6 +30,48 @@ class ColumnContract(BaseModel):
     @classmethod
     def name_must_be_identifier(cls, value: str) -> str:
         return _require_ident(value)
+
+    def coerce_value(self, value: Any, *, field_label: str | None = None) -> Any:
+        """Coerce ``value`` to this column's declared dtype or raise ValueError."""
+        label = field_label if field_label is not None else self.name
+        dtype = self.dtype
+        if dtype == "int64":
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"{label} requires an int64 value")
+            return value
+        if dtype == "float64":
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ValueError(f"{label} requires a float64 value")
+            return float(value)
+        if dtype == "utf8":
+            if not isinstance(value, str):
+                raise ValueError(f"{label} requires a utf8 value")
+            return value
+        if dtype == "bool":
+            if not isinstance(value, bool):
+                raise ValueError(f"{label} requires a bool value")
+            return value
+        if dtype == "date":
+            if isinstance(value, datetime):
+                raise ValueError(f"{label} requires a date value, not a datetime")
+            if isinstance(value, date):
+                return value
+            if isinstance(value, str):
+                try:
+                    return date.fromisoformat(value)
+                except ValueError as exc:
+                    raise ValueError(f"{label} requires an ISO date value") from exc
+            raise ValueError(f"{label} requires a date value")
+        if dtype == "datetime":
+            if isinstance(value, datetime):
+                return value
+            if isinstance(value, str):
+                try:
+                    return datetime.fromisoformat(value)
+                except ValueError as exc:
+                    raise ValueError(f"{label} requires an ISO datetime value") from exc
+            raise ValueError(f"{label} requires a datetime value")
+        raise ValueError(f"Unsupported contract dtype {dtype!r}")
 
 
 class TableContract(BaseModel):
@@ -83,6 +126,10 @@ class TableContract(BaseModel):
 
     def has_column(self, name: str) -> bool:
         return any(c.name == name for c in self.columns)
+
+    def coerce_column_value(self, column: str, value: Any) -> Any:
+        """Coerce ``value`` to the declared dtype of ``column`` or raise ValueError."""
+        return self.column(column).coerce_value(value, field_label=f"{self.table}.{column}")
 
 
 TABLE_CONTRACTS: dict[str, TableContract] = {}

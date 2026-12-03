@@ -12,6 +12,8 @@ from airflow_dq_agent import load_registry
 from airflow_dq_agent.contracts import CandidateAction, Proposal, QualityEvidence, TargetSet
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, get_table_contract
 from airflow_dq_agent.evals import evaluate_plan, evaluate_proposal
+from airflow_dq_agent.lineage.graph import LINEAGE, get_lineage
+from airflow_dq_agent.load import use_registry
 from airflow_dq_agent.planning import compile_remediation_plan
 from airflow_dq_agent.quality import run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS, get_check_spec
@@ -40,15 +42,42 @@ checks:
 """
 
 
+_FK_YAML = """\
+tables:
+  - table: parent
+    grain: one row per parent_id
+    description: Adopter parent.
+    primary_key: [parent_id]
+    columns:
+      - name: parent_id
+        dtype: int64
+        unique: true
+  - table: child
+    grain: one row per child_id
+    description: Adopter child linked by FK.
+    primary_key: [child_id]
+    columns:
+      - name: child_id
+        dtype: int64
+        unique: true
+      - name: parent_id
+        dtype: int64
+    foreign_keys:
+      - [parent_id, parent, parent_id]
+"""
+
+
 @pytest.fixture(autouse=True)
 def restore_registries() -> None:
     contracts = dict(TABLE_CONTRACTS)
     checks = dict(CHECK_SPECS)
+    lineage_edges = list(LINEAGE.edges)
     yield
     TABLE_CONTRACTS.clear()
     TABLE_CONTRACTS.update(contracts)
     CHECK_SPECS.clear()
     CHECK_SPECS.update(checks)
+    LINEAGE.edges[:] = lineage_edges
 
 
 def test_examples_warehouse_yaml_loads() -> None:
@@ -217,3 +246,28 @@ def test_yaml_registry_compiles_and_evaluates(tmp_path: Path) -> None:
     assert plan.items[0].kind == "executable"
     assert plan.items[0].table == "ext_invoice"
     assert evaluate_plan(plan).passed
+
+
+def test_yaml_registry_derives_fk_lineage_at_read_time(tmp_path: Path) -> None:
+    path = tmp_path / "fk-registry.yaml"
+    path.write_text(_FK_YAML)
+    load_registry(path)
+
+    child = get_lineage("child")
+    assert child["upstream"] == ["parent"]
+    assert child["downstream"] == []
+    parent = get_lineage("parent")
+    assert parent["downstream"] == ["child"]
+    assert parent["upstream"] == []
+
+
+def test_use_registry_clears_prior_demo_pipeline_edges(tmp_path: Path) -> None:
+    assert any(edge.kind == "pipeline" for edge in LINEAGE.edges)
+
+    path = tmp_path / "fk-registry.yaml"
+    path.write_text(_FK_YAML)
+    use_registry(path)
+
+    assert LINEAGE.edges == []
+    assert get_lineage("child")["upstream"] == ["parent"]
+    assert not any(edge.source.startswith("stg_") for edge in LINEAGE.edges)

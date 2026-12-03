@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 authors = [{ name = "airflow-dq-agent contributors" }]
-keywords = ["airflow", "data-quality", "pandera", "pydantic-ai", "evals"]
+keywords = ["airflow", "data-quality", "pydantic-ai", "evals"]
 classifiers = [
   "Programming Language :: Python :: 3.12",
   "License :: OSI Approved :: MIT License",
@@ -21,12 +21,10 @@ dependencies = [
   "pydantic-settings>=2.6,<3",
   "pydantic-ai-slim[openai,mcp]>=2.0,<3",
   "polars>=1.17",
-  "pandera[polars]>=0.22",
   "sqlalchemy[asyncio]>=2.0.36,<2.1",
   "psycopg[binary]>=3.2",
   "fastmcp>=2.10,<5",
   "pyyaml>=6.0",
-  "sqlglot>=25.0",
   "python-dotenv>=1.0",
 ]
 
@@ -91,7 +89,7 @@ quote-style = "double"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "-q --strict-markers"
+addopts = "-q --strict-markers --import-mode=importlib"
 markers = [
   "integration: hits Postgres (testcontainers or TEST_WAREHOUSE_DSN)",
   "eval: deterministic eval-harness cases (no live LLM)",
@@ -121,10 +119,8 @@ pretty = true
 
 [[tool.mypy.overrides]]
 module = [
-  "pandera.*",
   "fastmcp.*",
   "testcontainers.*",
-  "sqlglot.*",
   "pydantic_ai.*",
   "airflow.*",
 ]
