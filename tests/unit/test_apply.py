@@ -31,7 +31,7 @@ from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.planning import compile_remediation_plan
-from airflow_dq_agent.planning.admission import create_apply_admission
+from airflow_dq_agent.planning.admission import AdmissionExpiredError, create_apply_admission
 from airflow_dq_agent.planning.review import build_approval_review
 from airflow_dq_agent.traces import InMemoryAuditRepository
 from airflow_dq_agent.traces.lineage import apply_result_event, decision_event, review_event
@@ -1037,6 +1037,126 @@ def test_expiry_after_target_resolution_refuses_without_writing(
     ] == []
     kinds = [getattr(event, "kind", None) for event in lineage]
     assert "apply_succeeded" not in kinds
+
+
+def test_expiry_while_the_deadline_is_armed_stops_before_the_next_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Time spent setting the timeouts counts, so the clock is read again once they are set."""
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    expired_at = admission.expires_at + timedelta(seconds=1)
+
+    def clock() -> datetime:
+        # Inside the lifetime until SET LOCAL lock_timeout has run, past it from then on.
+        timeouts_set = any(
+            "lock_timeout" in sql for sql, _params in engine.transaction.connection.calls
+        )
+        return expired_at if timeouts_set else now
+
+    lineage: list[object] = []
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
+    )
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.append_event",
+        lambda event, **_: lineage.append(event),
+    )
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired"):
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            dry_run=False,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            clock=clock,
+            run_id="unit-expiry-while-arming",
+            audit_sink=_NoopAuditSink(),
+        )
+
+    statements = [sql for sql, _params in engine.transaction.connection.calls]
+    assert "lock_timeout" in statements[-1]
+    assert [sql for sql in statements if "admission_consumed" in sql] == []
+    assert [sql for sql in statements if "record_apply_result" in sql] == []
+    assert [
+        sql for sql in statements if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ] == []
+    assert engine.transaction.rolled_back
+    assert engine.transaction.committed is False
+    assert "apply_succeeded" not in [getattr(event, "kind", None) for event in lineage]
+
+
+def test_an_expired_admission_without_a_committed_result_is_refused_with_the_typed_error() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired"):
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            dry_run=False,
+            engine=engine,  # type: ignore[arg-type]
+            now=admission.expires_at + timedelta(seconds=1),
+            run_id="unit-expired-at-entry",
+            audit_sink=_NoopAuditSink(),
+        )
+
+    statements = [sql for sql, _params in engine.transaction.connection.calls]
+    assert [
+        sql for sql in statements if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ] == []
+    assert [sql for sql in statements if "admission_consumed" in sql] == []
+
+
+def test_a_refusal_that_only_mentions_expiry_is_not_an_expired_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expiry recovery follows the error type; the same words in another refusal do not count."""
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    lineage: list[object] = []
+
+    class _LookalikeResolver:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def resolve_item(self, _: object, item: object) -> TargetSet:
+            raise AssertionError("mutation apply must lock, not resolve")
+
+        def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+            raise PermissionError("Refusing apply: apply admission has expired")
+
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _LookalikeResolver
+    )
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.append_event",
+        lambda event, **_: lineage.append(event),
+    )
+
+    with pytest.raises(PermissionError, match="apply admission has expired") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            dry_run=False,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            run_id="unit-lookalike-expiry",
+            audit_sink=_NoopAuditSink(),
+        )
+
+    assert not isinstance(raised.value, AdmissionExpiredError)
+    assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
 
 
 def test_committed_admission_expired_during_resolution_returns_original_result(

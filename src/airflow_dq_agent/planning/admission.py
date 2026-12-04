@@ -21,6 +21,10 @@ from airflow_dq_agent.planning.review import build_approval_review
 from airflow_dq_agent.traces.repository import AuditLineageLookup
 
 
+class AdmissionExpiredError(PermissionError):
+    """The apply admission's lifetime ended before the statement it protects could start."""
+
+
 def _verify_durable_approval(
     plan: RemediationPlan,
     evaluation: EvalReport,

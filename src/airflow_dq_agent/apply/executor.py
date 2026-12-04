@@ -29,6 +29,7 @@ from airflow_dq_agent.contracts.models import (
     QualitySuiteReport,
     RemediationPlan,
 )
+from airflow_dq_agent.planning.admission import AdmissionExpiredError
 from airflow_dq_agent.planning.authorization import authorize_apply, authorize_dry_run
 from airflow_dq_agent.planning.integrity import verify_executable_params, verify_plan_integrity
 from airflow_dq_agent.planning.targets import (
@@ -49,11 +50,6 @@ class _AdmissionConsumed(PermissionError):
 def _is_serialization_failure(exc: BaseException) -> bool:
     """Detect a SQLSTATE 40001 abort: the txn rolled back, commit fate unknown."""
     return getattr(getattr(exc, "orig", None), "sqlstate", None) == "40001"
-
-
-def _is_expired_admission(exc: BaseException) -> bool:
-    """An in-transaction expiry must still recover a result that already committed."""
-    return isinstance(exc, PermissionError) and "apply admission has expired" in str(exc)
 
 
 class _AuditEventSink(Protocol):
@@ -322,6 +318,14 @@ def _read_apply_clock(
     return datetime.now(UTC)
 
 
+def _remaining_lifetime_ms(admission: ApplyAdmission, reading: datetime) -> int:
+    """A spent admission must refuse; a zero timeout would disable the wait bound."""
+    remaining_ms = int((admission.expires_at - reading).total_seconds() * 1000)
+    if reading > admission.expires_at or remaining_ms <= 0:
+        raise AdmissionExpiredError("Refusing apply: apply admission has expired")
+    return remaining_ms
+
+
 def _arm_admission_deadline(
     connection: object,
     admission: ApplyAdmission,
@@ -329,17 +333,19 @@ def _arm_admission_deadline(
     clock: Callable[[], datetime] | None,
     now: datetime | None,
 ) -> None:
-    """A spent admission must refuse; a zero timeout would disable the wait bound."""
-    reading = _read_apply_clock(clock, now)
-    remaining_ms = int((admission.expires_at - reading).total_seconds() * 1000)
-    if reading > admission.expires_at or remaining_ms <= 0:
-        raise PermissionError("Refusing apply: apply admission has expired")
+    """Bound the next statements by the admission's remaining lifetime, or refuse.
+
+    Setting the timeouts takes time, so the clock is read again once they are in place: a
+    statement must not start on an admission that expired while it was being armed.
+    """
+    remaining_ms = _remaining_lifetime_ms(admission, _read_apply_clock(clock, now))
     connection.execute(  # type: ignore[attr-defined]
         text(f"SET LOCAL statement_timeout = {remaining_ms}")
     )
     connection.execute(  # type: ignore[attr-defined]
         text(f"SET LOCAL lock_timeout = {remaining_ms}")
     )
+    _remaining_lifetime_ms(admission, _read_apply_clock(clock, now))
 
 
 def _export_supplementary_apply_event(sink: _AuditEventSink, event: AuditEvent) -> None:
@@ -416,7 +422,7 @@ def apply_plan(
                 recovered = None
             if recovered is not None:
                 return recovered
-            raise PermissionError("Refusing apply: apply admission has expired")
+            raise AdmissionExpiredError("Refusing apply: apply admission has expired")
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
     resolver = PostgresTargetSetResolver(binding=resolved_binding)
@@ -525,7 +531,7 @@ def apply_plan(
         if (
             not dry_run
             and admission is not None
-            and (_is_serialization_failure(exc) or _is_expired_admission(exc))
+            and (_is_serialization_failure(exc) or isinstance(exc, AdmissionExpiredError))
         ):
             recovered = _recover_committed_result(
                 database, plan=plan, evaluation=evaluation, admission=admission
