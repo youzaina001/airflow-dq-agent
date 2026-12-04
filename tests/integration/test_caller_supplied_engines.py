@@ -127,7 +127,8 @@ def test_run_quality_suite_preserves_caller_engine_connection_hook(
             read_engine=read_engine, audit_sink=PostgresAuditSink(engine=audit_engine)
         )
 
-        assert any("warehouse.fact_orders" in statement for statement in statements)
+        assert any('"warehouse"."fact_orders"' in statement for statement in statements)
+        assert not any("SELECT *" in statement for statement in statements)
         _assert_expected_defects(report)
         _assert_postgres_audit(audit_engine, report)
     finally:

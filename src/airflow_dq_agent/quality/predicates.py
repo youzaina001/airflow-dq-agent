@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 import polars as pl
 
 from airflow_dq_agent.contracts.models import Dimension
-from airflow_dq_agent.contracts.tables import get_table_contract
-
-_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+from airflow_dq_agent.contracts.tables import get_table_contract, quote_ident, require_ident
 
 
 class CheckView(Protocol):
@@ -25,16 +22,6 @@ class CheckView(Protocol):
     business_key: list[str] | None
 
 
-def _ident(name: str) -> str:
-    if not _IDENT.fullmatch(name):
-        raise ValueError(f"Refusing unvalidated identifier {name!r}")
-    return name
-
-
-def _quoted(name: str) -> str:
-    return f'"{_ident(name)}"'
-
-
 def _sql_str(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -42,14 +29,14 @@ def _sql_str(value: str) -> str:
 def _require_column(spec: CheckView) -> str:
     if spec.column is None:
         raise ValueError(f"{spec.check_id} does not name a column")
-    return _ident(spec.column)
+    return require_ident(spec.column)
 
 
 def _primary_key(table: str) -> str:
     contract = get_table_contract(table)
     if len(contract.primary_key) != 1:
         raise ValueError(f"{table} does not have a single-column primary key")
-    return _ident(contract.primary_key[0])
+    return require_ident(contract.primary_key[0])
 
 
 def _foreign_key(spec: CheckView) -> tuple[str, str, str]:
@@ -81,7 +68,7 @@ def _in_list(values: Sequence[str]) -> str:
 
 def _qualified(table: str) -> str:
     contract = get_table_contract(table)
-    return f"{_ident(contract.schema_name)}.{_ident(contract.table)}"
+    return f"{require_ident(contract.schema_name)}.{require_ident(contract.table)}"
 
 
 def sample_sql_for(spec: CheckView) -> str:
@@ -90,8 +77,8 @@ def sample_sql_for(spec: CheckView) -> str:
         contract = get_table_contract(table)
         return (
             "SELECT column_name FROM information_schema.columns "
-            f"WHERE table_schema = {_sql_str(_ident(contract.schema_name))} "
-            f"AND table_name = {_sql_str(_ident(contract.table))} "
+            f"WHERE table_schema = {_sql_str(require_ident(contract.schema_name))} "
+            f"AND table_name = {_sql_str(require_ident(contract.table))} "
             "ORDER BY ordinal_position LIMIT :limit"
         )
     pk = _primary_key(table)
@@ -108,7 +95,7 @@ def sample_sql_for(spec: CheckView) -> str:
         keys = spec.business_key
         if not keys:
             raise ValueError(f"{spec.check_id} does not declare a business_key")
-        columns = ", ".join(_ident(key) for key in keys)
+        columns = ", ".join(require_ident(key) for key in keys)
         return (
             f"SELECT {columns}, COUNT(*) AS n FROM {qualified} "
             f"GROUP BY {columns} HAVING COUNT(*) > 1 LIMIT :limit"
@@ -116,10 +103,10 @@ def sample_sql_for(spec: CheckView) -> str:
     if spec.dimension is Dimension.REFERENTIAL_INTEGRITY:
         fk_column, ref_table, ref_column = _foreign_key(spec)
         return (
-            f"SELECT t.{pk}, t.{_ident(fk_column)} FROM {qualified} t "
+            f"SELECT t.{pk}, t.{require_ident(fk_column)} FROM {qualified} t "
             f"LEFT JOIN {_qualified(ref_table)} r "
-            f"ON r.{_ident(ref_column)} = t.{_ident(fk_column)} "
-            f"WHERE r.{_ident(ref_column)} IS NULL ORDER BY t.{pk} LIMIT :limit"
+            f"ON r.{require_ident(ref_column)} = t.{require_ident(fk_column)} "
+            f"WHERE r.{require_ident(ref_column)} IS NULL ORDER BY t.{pk} LIMIT :limit"
         )
     raise ValueError(f"{spec.check_id} has no sample SQL for {spec.dimension}")
 
@@ -134,8 +121,8 @@ def _validity_sample_sql(spec: CheckView, qualified: str, pk: str) -> str:
             f"ORDER BY {pk} LIMIT :limit"
         )
     if spec.window_start_column and spec.window_end_column:
-        start = _ident(spec.window_start_column)
-        end = _ident(spec.window_end_column)
+        start = require_ident(spec.window_start_column)
+        end = require_ident(spec.window_end_column)
         return (
             f"SELECT {pk}, {column}, {start}, {end} FROM {qualified} "
             f"WHERE {column} IS NOT NULL AND ({column} < {start} OR {column} > {end}) "
@@ -150,25 +137,43 @@ def _validity_sample_sql(spec: CheckView, qualified: str, pk: str) -> str:
 
 def quarantine_predicate_for(spec: CheckView) -> str | None:
     if spec.dimension is Dimension.COMPLETENESS:
-        column = _quoted(_require_column(spec))
+        column = quote_ident(_require_column(spec))
         return f"t.{column} IS NULL"
     if spec.dimension is Dimension.VALIDITY:
-        column = _quoted(_require_column(spec))
+        column = quote_ident(_require_column(spec))
         if spec.contains is not None:
             pattern = _like_pattern(spec.contains)
             return f"t.{column} IS NULL OR t.{column} NOT LIKE {pattern}"
         if spec.window_start_column and spec.window_end_column:
-            start = _quoted(spec.window_start_column)
-            end = _quoted(spec.window_end_column)
+            start = quote_ident(spec.window_start_column)
+            end = quote_ident(spec.window_end_column)
             return f"t.{column} IS NOT NULL AND (t.{column} < t.{start} OR t.{column} > t.{end})"
         allowed = _in_list(_allowed_values(spec))
         return f"t.{column} NOT IN ({allowed})"
     return None
 
 
+def schema_drift_rows(
+    spec: CheckView, observed_columns: Mapping[str, Sequence[str]]
+) -> pl.DataFrame:
+    """Evaluate contract schema drift directly from observed column names."""
+    expected = set(get_table_contract(spec.table).column_names)
+    if spec.table not in observed_columns:
+        return pl.DataFrame({"kind": ["missing_table"], "column": [spec.table]})
+    observed = set(observed_columns[spec.table])
+    extra = sorted(observed - expected)
+    missing = sorted(expected - observed)
+    rows = [{"kind": "extra", "column": column} for column in extra] + [
+        {"kind": "missing", "column": column} for column in missing
+    ]
+    if not rows:
+        return pl.DataFrame({"kind": [], "column": []})
+    return pl.DataFrame(rows)
+
+
 def failed_rows(spec: CheckView, frames: Mapping[str, pl.DataFrame]) -> pl.DataFrame:
     if spec.dimension is Dimension.SCHEMA_DRIFT:
-        return _schema_drift_rows(spec, frames)
+        return schema_drift_rows(spec, {name: list(df.columns) for name, df in frames.items()})
     df = frames[spec.table]
     if spec.dimension is Dimension.COMPLETENESS:
         return df.filter(pl.col(_require_column(spec)).is_null())
@@ -205,18 +210,3 @@ def _validity_rows(spec: CheckView, df: pl.DataFrame) -> pl.DataFrame:
         )
     allowed = _allowed_values(spec)
     return df.filter(~pl.col(column).is_in(allowed))
-
-
-def _schema_drift_rows(spec: CheckView, frames: Mapping[str, pl.DataFrame]) -> pl.DataFrame:
-    expected = set(get_table_contract(spec.table).column_names)
-    if spec.table not in frames:
-        return pl.DataFrame({"kind": ["missing_table"], "column": [spec.table]})
-    observed = set(frames[spec.table].columns)
-    extra = sorted(observed - expected)
-    missing = sorted(expected - observed)
-    rows = [{"kind": "extra", "column": column} for column in extra] + [
-        {"kind": "missing", "column": column} for column in missing
-    ]
-    if not rows:
-        return pl.DataFrame({"kind": [], "column": []})
-    return pl.DataFrame(rows)

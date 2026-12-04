@@ -208,7 +208,8 @@ def test_ledgerlens_three_module_make_engine_rebinding_against_postgres(
         report = run_quality_suite(warehouse_dsn)
 
         assert report.audit_event_id is not None
-        assert any("warehouse.fact_orders" in sql for sql in statements)
+        assert any('"warehouse"."fact_orders"' in sql for sql in statements)
+        assert not any("SELECT *" in sql for sql in statements)
         assert any("dq.traces" in sql for sql in statements)
         assert any("dq.check_runs" in sql for sql in statements)
 
