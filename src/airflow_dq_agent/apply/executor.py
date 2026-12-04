@@ -35,9 +35,10 @@ from airflow_dq_agent.planning.integrity import verify_executable_params, verify
 from airflow_dq_agent.planning.targets import (
     PostgresTargetSetResolver,
     TargetSetLimitExceededError,
+    TargetSetRechecker,
 )
 from airflow_dq_agent.traces.lineage import apply_result_event
-from airflow_dq_agent.traces.writer import JsonlAuditSink, append_event
+from airflow_dq_agent.traces.writer import JsonlAuditSink, LineageAppender, append_event
 from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,13 @@ def _is_serialization_failure(exc: BaseException) -> bool:
 
 class _AuditEventSink(Protocol):
     def append(self, event: AuditEvent) -> None: ...
+
+
+class _SettingsLineage:
+    """The default Audit Lineage appender: the module level `append_event`, built from settings."""
+
+    def append(self, event: AuditEvent) -> object:
+        return append_event(event)
 
 
 class AppliedStep(BaseModel):
@@ -291,6 +299,7 @@ def _emit_apply_failed(
     result: ApplyResult,
     resolved_run_id: str,
     dry_run: bool,
+    trail: LineageAppender,
 ) -> None:
     failure = apply_result_event(
         plan,
@@ -304,7 +313,7 @@ def _emit_apply_failed(
         reasons=["controlled apply failed before a result could be admitted"],
         failed=True,
     )
-    append_event(failure)
+    trail.append(failure)
 
 
 def _read_apply_clock(
@@ -374,6 +383,8 @@ def apply_plan(
     run_id: str | None = None,
     now: datetime | None = None,
     audit_sink: _AuditEventSink | None = None,
+    resolver: TargetSetRechecker | None = None,
+    audit_trail: LineageAppender | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ApplyResult:
     """Recheck a whole-plan admission, lock targets, and mutate only matching rows.
@@ -382,6 +393,11 @@ def apply_plan(
     admission first, then recomputes each controlled target set in the same database
     transaction that either records a dry run or performs all mutation statements.
     A timestamp sampled before that transaction does not authorize a later write.
+
+    `resolver` rechecks target sets and defaults to a PostgreSQL resolver over the resolved
+    binding. `audit_trail` receives the authoritative lineage events written outside the apply
+    transaction (the dry run event and `apply_failed`) and defaults to the settings audit trail.
+    `audit_sink` receives only the supplementary export after a committed apply.
     """
     applied_at = _read_apply_clock(clock, now)
     if sum(value is not None for value in (binding, engine, dsn)) > 1:
@@ -425,7 +441,10 @@ def apply_plan(
             raise AdmissionExpiredError("Refusing apply: apply admission has expired")
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
-    resolver = PostgresTargetSetResolver(binding=resolved_binding)
+    target_resolver: TargetSetRechecker = (
+        resolver if resolver is not None else PostgresTargetSetResolver(binding=resolved_binding)
+    )
+    trail: LineageAppender = audit_trail if audit_trail is not None else _SettingsLineage()
     result = ApplyResult(
         run_id=resolved_run_id,
         dry_run=dry_run,
@@ -444,7 +463,7 @@ def apply_plan(
                 _refuse_consumed_admission(connection, admission)
             for item in executable:
                 try:
-                    actual_targets = resolver.recheck(connection, item)
+                    actual_targets = target_resolver.recheck(connection, item)
                 except TargetSetLimitExceededError as exc:
                     raise PermissionError(
                         "Refusing apply: controlled target set changed after plan compilation"
@@ -511,7 +530,7 @@ def apply_plan(
                     ) from exc
         if dry_run:
             assert event is not None
-            append_event(event)
+            trail.append(event)
     except _AdmissionConsumed as exc:
         assert admission is not None
         recovered = _recover_committed_result(
@@ -547,6 +566,7 @@ def apply_plan(
             result=result,
             resolved_run_id=resolved_run_id,
             dry_run=dry_run,
+            trail=trail,
         )
         raise
     if not dry_run:

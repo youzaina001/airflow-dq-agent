@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -18,13 +18,19 @@ class TargetSetLimitExceededError(ValueError):
     """Raised when a remediation target set exceeds the configured row safety cap."""
 
 
+class TargetSetRechecker(Protocol):
+    """Recomputes an executable item's target set inside the caller's transaction."""
+
+    def recheck(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet: ...
+
+
 def _fingerprint_target_rows(table: str, rows: list[tuple[Any, ...]]) -> str:
     """Fingerprint ordered primary-key tuples without retaining them in a plan or audit event."""
     return canonical_fingerprint({"table": table, "primary_keys": rows})
 
 
 class PostgresTargetSetResolver:
-    """Read controlled targets at compile time and lock/recheck them at apply time."""
+    """Read controlled targets at compile time and recheck them inside the apply transaction."""
 
     def __init__(
         self,
