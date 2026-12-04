@@ -12,6 +12,7 @@ from typing import Any
 
 from airflow.exceptions import AirflowSkipException
 from airflow.sdk import dag, task
+from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.agent import run_proposal_agent, safe_proposal_for_xcom
 from airflow_dq_agent.config import get_settings
@@ -25,7 +26,11 @@ from airflow_dq_agent.quality import read_quality_suite, sample_free_report
 from airflow_dq_agent.quality.registry import CHECK_SPECS
 from airflow_dq_agent.shadow import EMPTY_SUITE, configuration_error, render_shadow_review
 from airflow_dq_agent.traces import audit_trail_for_settings, candidate_proposal_event
-from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
+from airflow_dq_agent.warehouse.db import (
+    WarehouseBinding,
+    make_engine,
+    raise_read_connection_failed,
+)
 
 settings = get_settings()
 dq_shadow = None
@@ -59,7 +64,10 @@ if settings.registry_path is not None:
     def dq_shadow() -> None:  # type: ignore[no-redef]
         @task
         def run_suite_task() -> dict[str, Any]:
-            read_engine = make_engine(read_dsn)
+            try:
+                read_engine = make_engine(read_dsn)
+            except (SQLAlchemyError, ValueError):
+                raise_read_connection_failed()
             try:
                 report = read_quality_suite(read_engine)
             finally:
@@ -98,7 +106,10 @@ if settings.registry_path is not None:
             report = QualitySuiteReport.model_validate(report_data)
             proposal = Proposal.model_validate(candidate_data["proposal"])
             candidate_evaluation = EvalReport.model_validate(candidate_data["candidate_evaluation"])
-            read_engine = make_engine(read_dsn)
+            try:
+                read_engine = make_engine(read_dsn)
+            except (SQLAlchemyError, ValueError):
+                raise_read_connection_failed()
             try:
                 trail = audit_trail_for_settings(settings)
                 prepared = prepare_plan_review(

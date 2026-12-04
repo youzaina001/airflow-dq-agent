@@ -292,7 +292,10 @@ def _run_live(report: QualitySuiteReport, settings: Settings) -> AgentRun:
     provider = OpenAIProvider(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
     model = OpenAIChatModel(model_name, provider=provider)
     prompt = build_prompt(report)
-    read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+    try:
+        read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+    except (SQLAlchemyError, ValueError):
+        raise_read_connection_failed()
     try:
         agent = Agent(
             model,

@@ -9,13 +9,13 @@ import pytest
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.cli import build_parser, main
-from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import AuditEvent, CheckStatus, QualitySuiteReport, TargetSet
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.lineage.graph import LINEAGE
 from airflow_dq_agent.quality import run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS
+from airflow_dq_agent.traces import MirrorOutcome, RecordedReport, quality_report_event
 from airflow_dq_agent.warehouse.db import READ_CONNECTION_FAILED
 
 
@@ -79,14 +79,8 @@ def _configure(monkeypatch: pytest.MonkeyPatch, registry: Path) -> None:
 
 
 def _invoice_report() -> QualitySuiteReport:
-    raw = run_suite_on_frames(
+    return run_suite_on_frames(
         {"invoice": pl.DataFrame({"invoice_id": [1, 2], "amount": [10.0, None]})}
-    )
-    return raw.model_copy(
-        update={
-            "audit_event_id": "existing-root",
-            "fingerprint": report_payload_fingerprint(raw),
-        }
     )
 
 
@@ -206,14 +200,32 @@ def test_check_errors_do_not_prepare_a_review(
         def dispose(self) -> None:
             return None
 
+    events: list[AuditEvent] = []
+
+    class _Trail:
+        def record_report(self, item: QualitySuiteReport) -> RecordedReport:
+            event = quality_report_event(item)
+            events.append(event)
+            return RecordedReport(
+                report=item.model_copy(update={"audit_event_id": event.event_id}),
+                event=event,
+                mirror=MirrorOutcome(ok=True),
+            )
+
+        def append(self, event: AuditEvent) -> MirrorOutcome:
+            events.append(event)
+            return MirrorOutcome(ok=True)
+
     report = QualitySuiteReport(checks=[errored], observed_columns={})
     monkeypatch.setattr("airflow_dq_agent.cli.make_engine", lambda _dsn: _FakeEngine())
     monkeypatch.setattr("airflow_dq_agent.cli.read_quality_suite", lambda _engine: report)
+    monkeypatch.setattr("airflow_dq_agent.cli.audit_trail_for_settings", lambda _s: _Trail())
     assert main(["shadow", "--registry", str(path)]) == 2
     output = capsys.readouterr().out
     assert "incomplete" in output
     assert "Proposed effect:" not in output
     assert "Traceback" not in output
+    assert [event.kind for event in events] == ["quality_report"]
 
 
 def test_composite_primary_key_is_refused_before_review(
@@ -249,9 +261,18 @@ def test_passing_shadow_review_leads_with_the_adopter_effect(
         return _invoice_report()
 
     class _Trail:
-        def append(self, event: AuditEvent) -> object:
+        def record_report(self, item: QualitySuiteReport) -> RecordedReport:
+            event = quality_report_event(item)
             events.append(event)
-            return object()
+            return RecordedReport(
+                report=item.model_copy(update={"audit_event_id": event.event_id}),
+                event=event,
+                mirror=MirrorOutcome(ok=True),
+            )
+
+        def append(self, event: AuditEvent) -> MirrorOutcome:
+            events.append(event)
+            return MirrorOutcome(ok=True)
 
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"
@@ -292,12 +313,13 @@ def test_passing_shadow_review_leads_with_the_adopter_effect(
     assert "No Human Decision" in head
     assert "Plan fingerprint:" in audit
     assert [event.kind for event in events] == [
+        "quality_report",
         "candidate_proposal",
         "plan_compiled",
         "evaluation",
         "approval_review",
     ]
-    assert events[0].predecessor_ids == ["existing-root"]
+    assert events[1].predecessor_ids == [events[0].event_id]
     assert "fact_orders.total_amount.completeness" not in CHECK_SPECS
 
 
@@ -312,8 +334,16 @@ def test_unresolved_targets_keep_failed_check_evidence_in_the_shadow_review(
             return None
 
     class _Trail:
-        def append(self, _event: AuditEvent) -> object:
-            return object()
+        def record_report(self, item: QualitySuiteReport) -> RecordedReport:
+            event = quality_report_event(item)
+            return RecordedReport(
+                report=item.model_copy(update={"audit_event_id": event.event_id}),
+                event=event,
+                mirror=MirrorOutcome(ok=True),
+            )
+
+        def append(self, _event: AuditEvent) -> MirrorOutcome:
+            return MirrorOutcome(ok=True)
 
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"

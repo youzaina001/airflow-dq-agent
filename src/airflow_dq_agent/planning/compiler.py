@@ -184,12 +184,13 @@ def compile_remediation_plan(
     )
     candidate_fingerprint = canonical_fingerprint(candidate)
     plan_id = uuid4().hex
-    if warehouse_environment_id is not None:
-        bound_environment_id = warehouse_environment_id
-    else:
-        bound_environment_id = target_sets.warehouse_environment_id
-        if not isinstance(bound_environment_id, str) or not bound_environment_id:
-            raise ValueError("target_sets.warehouse_environment_id must be a non-empty string")
+    bound_environment_id = (
+        warehouse_environment_id
+        if warehouse_environment_id is not None
+        else target_sets.warehouse_environment_id
+    )
+    if not isinstance(bound_environment_id, str) or not bound_environment_id.strip():
+        raise ValueError("warehouse_environment_id must be a non-empty string")
     plan_fingerprint = plan_payload_fingerprint(
         plan_id=plan_id,
         quality_run_id=report.run_id,

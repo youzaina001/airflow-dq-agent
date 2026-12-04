@@ -100,11 +100,8 @@ def _require_apply_warehouse_environment(
     admission: ApplyAdmission,
     *,
     binding: WarehouseBinding,
-    warehouse_environment_id: str | None,
 ) -> None:
-    applied = (
-        warehouse_environment_id if warehouse_environment_id is not None else binding.environment_id
-    )
+    applied = binding.environment_id
     if applied != plan.warehouse_environment_id or applied != admission.warehouse_environment_id:
         raise PermissionError(
             "Refusing apply: apply connection is a different warehouse/environment"
@@ -231,12 +228,18 @@ def _require_plan_admission(
     verify_admission_integrity(plan, evaluation, admission, refusing="apply")
     verify_policy_snapshot(plan, admission=admission, refusing="apply", after="admission")
     verify_executable_params(plan, report=report, refusing="apply")
+    if not admission.decision_event_id.strip():
+        raise ValueError("apply_plan requires a persisted predecessor audit event id")
     if connection is not None:
         _refuse_consumed_admission(connection, admission)
 
 
 def _require_dry_run(
-    plan: RemediationPlan, evaluation: EvalReport, *, report: QualitySuiteReport
+    plan: RemediationPlan,
+    evaluation: EvalReport,
+    *,
+    report: QualitySuiteReport,
+    admission: ApplyAdmission | None = None,
 ) -> None:
     if plan.blocked or any(not isinstance(item, ExecutablePlanItem) for item in plan.items):
         raise PermissionError("Refusing dry run: remediation plan is blocked")
@@ -247,6 +250,11 @@ def _require_dry_run(
     verify_evaluation_integrity(plan, evaluation, refusing="dry run")
     verify_policy_snapshot(plan, refusing="dry run", after="evaluation")
     verify_executable_params(plan, report=report, refusing="dry run")
+    predecessor_id = (
+        admission.decision_event_id if admission is not None else evaluation.audit_event_id
+    )
+    if not predecessor_id or not predecessor_id.strip():
+        raise ValueError("apply_plan dry run requires a persisted predecessor audit event id")
 
 
 def _result_fingerprint(
@@ -407,7 +415,6 @@ def apply_plan(
     binding: WarehouseBinding | None = None,
     engine: Engine | None = None,
     dsn: str | None = None,
-    warehouse_environment_id: str | None = None,
     run_id: str | None = None,
     now: datetime | None = None,
     audit_sink: _AuditEventSink | None = None,
@@ -424,7 +431,7 @@ def apply_plan(
     if sum(value is not None for value in (binding, engine, dsn)) > 1:
         raise ValueError("apply_plan accepts one of binding, engine, or dsn")
     if dry_run:
-        _require_dry_run(plan, evaluation, report=report)
+        _require_dry_run(plan, evaluation, report=report, admission=admission)
     else:
         if admission is None:
             raise PermissionError("Refusing apply: mutation requires an apply admission")
@@ -436,7 +443,6 @@ def apply_plan(
             plan,
             admission,
             binding=resolved_binding,
-            warehouse_environment_id=warehouse_environment_id,
         )
     database = resolved_binding.engine
     if not dry_run:

@@ -1,9 +1,7 @@
 import json
 from pathlib import Path
-from typing import cast
 
 import pytest
-from sqlalchemy.engine import Engine
 from tests.settings_isolation import (
     isolated_settings,
     use_isolated_settings,
@@ -15,8 +13,10 @@ from airflow_dq_agent.cli import command_demo
 from airflow_dq_agent.contracts.models import AuditEvent, QualitySuiteReport
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.traces import (
+    AtomicAuditSink,
     AuditTrail,
     MirrorOutcome,
+    PostgresAuditSink,
     append_event,
     candidate_proposal_event,
     quality_report_event,
@@ -163,7 +163,90 @@ def test_public_traces_package_does_not_record_a_human_decision() -> None:
     assert not hasattr(traces_writer, "trace_agent_run")
     with pytest.raises(ImportError):
         from airflow_dq_agent.traces import append_human_decision  # noqa: F401
-    assert cast(type[Engine], Engine) is Engine
+
+
+def test_audit_trail_refuses_already_rooted_report(tmp_path: Path) -> None:
+    report = seeded_failure_report()
+    rooted = report.model_copy(update={"audit_event_id": "existing-root"})
+    calls: list[str] = []
+
+    class _Postgres:
+        def append(self, event: AuditEvent) -> None:
+            del event
+            calls.append("append")
+
+        def record_check_runs(self, item: QualitySuiteReport) -> None:
+            del item
+            calls.append("record_check_runs")
+
+    trail = AuditTrail(postgres=_Postgres(), jsonl_dir=tmp_path, require_postgres=True)
+
+    with pytest.raises(ValueError, match="already has a persisted audit_event_id"):
+        trail.record_report(rooted)
+
+    assert calls == []
+    assert not (tmp_path / "agent-traces.jsonl").exists()
+
+
+def test_legacy_audit_sink_appends_trace_before_check_runs(tmp_path: Path) -> None:
+    report = seeded_failure_report()
+    call_order: list[str] = []
+
+    class _LegacySink:
+        def __init__(self, *, fail_append: bool = False) -> None:
+            self._fail_append = fail_append
+
+        def append(self, event: AuditEvent) -> None:
+            del event
+            call_order.append("append")
+            if self._fail_append:
+                raise RuntimeError("append failed")
+
+        def record_check_runs(self, item: QualitySuiteReport) -> None:
+            del item
+            call_order.append("record_check_runs")
+
+    legacy = _LegacySink()
+    assert not isinstance(legacy, AtomicAuditSink)
+    trail = AuditTrail(postgres=legacy, jsonl_dir=tmp_path, require_postgres=True)
+    trail.record_report(report)
+    assert call_order == ["append", "record_check_runs"]
+
+    call_order.clear()
+    failing = _LegacySink(fail_append=True)
+    failing_trail = AuditTrail(postgres=failing, jsonl_dir=tmp_path, require_postgres=True)
+    with pytest.raises(RuntimeError, match="append failed"):
+        failing_trail.record_report(report)
+    assert call_order == ["append"]
+
+
+def test_postgres_audit_sink_record_report_refuses_mismatched_event() -> None:
+    report = seeded_failure_report()
+    event = quality_report_event(report)
+
+    class _BeginTrackingEngine:
+        def __init__(self) -> None:
+            self.begin_calls = 0
+
+        def begin(self) -> None:
+            self.begin_calls += 1
+            raise AssertionError("engine.begin() must not be called")
+
+    engine = _BeginTrackingEngine()
+    sink = PostgresAuditSink(engine=engine)  # type: ignore[arg-type]
+    assert isinstance(sink, AtomicAuditSink)
+
+    mismatched_events = [
+        event.model_copy(update={"kind": "candidate_proposal"}),
+        event.model_copy(update={"quality_run_id": "other-run"}),
+        event.model_copy(update={"report_id": "other-report"}),
+        event.model_copy(update={"report_fingerprint": "sha256:other"}),
+    ]
+    for bad_event in mismatched_events:
+        with pytest.raises(ValueError, match="matching quality_report event"):
+            sink.record_report(report, bad_event)
+
+    assert engine.begin_calls == 0
 
 
 def test_cli_demo_trace_does_not_persist_sampled_proposal_identifiers(

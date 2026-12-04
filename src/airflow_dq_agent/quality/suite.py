@@ -253,7 +253,7 @@ def run_quality_suite(
     try:
         report = read_quality_suite(engine)
     finally:
-        if not supplied and hasattr(engine, "dispose"):
+        if not supplied:
             engine.dispose()
     # In HITL mode this is a required Postgres audit write; shadow mode retains the
     # supplementary JSONL event only.  Either way per-check samples never leave the

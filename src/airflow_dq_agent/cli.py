@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from pydantic import BaseModel
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.adoption import apply_governance_schema, provision_restricted_logins
@@ -41,13 +42,17 @@ from airflow_dq_agent.warehouse.db import (
 )
 
 
+def _open_read_engine(dsn: str) -> Engine:
+    try:
+        return make_engine(dsn)
+    except (SQLAlchemyError, ValueError):
+        raise_read_connection_failed()
+
+
 def _report(no_db: bool) -> QualitySuiteReport:
     if no_db:
         return seeded_failure_report()
-    try:
-        engine = make_engine(resolve_read_dsn())
-    except (SQLAlchemyError, ValueError):
-        raise_read_connection_failed()
+    engine = _open_read_engine(resolve_read_dsn())
     try:
         return read_quality_suite(engine)
     finally:
@@ -124,20 +129,21 @@ def _quality_exit(report: QualitySuiteReport, *, evaluation_blocked: bool = Fals
 
 def command_demo(no_db: bool) -> int:
     report = _report(no_db)
+    trail = audit_trail_for_settings(get_settings())
     if report.incomplete:
+        if not no_db:
+            trail.record_report(report)
         _print_suite_outcome(report)
         return 2
-    trail = audit_trail_for_settings(get_settings())
-    if report.audit_event_id is None:
-        report = trail.record_report(report).report
-    assert report.audit_event_id is not None
+    recorded = trail.record_report(report)
+    report = recorded.report
     agent_run = run_proposal_agent(report)
     # Durable JSONL/Postgres audit is the same privacy boundary as DAG XCom:
     # reconstruct authority-only identifiers before evaluation and tracing.
     proposal = Proposal.model_validate(safe_proposal_for_xcom(report, agent_run.proposal))
     agent_run = agent_run.model_copy(update={"proposal": proposal})
     evaluation = evaluate_proposal(report, proposal)
-    candidate = candidate_proposal_event(report, proposal, report.audit_event_id)
+    candidate = candidate_proposal_event(report, proposal, recorded.event.event_id)
     trail.append(candidate)
     _print_suite_outcome(report)
     print(
@@ -164,19 +170,10 @@ def _shadow_review(
     check_read_error: bool = False,
 ) -> int:
     """One shared shadow path: read, record one audit root, prepare, persist, render."""
+    read_engine: Engine | None = None
     try:
         try:
-            read_engine = make_engine(read_dsn)
-        except (SQLAlchemyError, ValueError):
-            raise_read_connection_failed()
-    except RuntimeError as exc:
-        if check_read_error and str(exc) == READ_CONNECTION_FAILED:
-            print(READ_CONNECTION_FAILED)
-            print("next: correct the read connection; do not review a remediation plan")
-            return 2
-        raise
-    try:
-        try:
+            read_engine = _open_read_engine(read_dsn)
             report = read_quality_suite(read_engine)
         except RuntimeError as exc:
             if check_read_error and str(exc) == READ_CONNECTION_FAILED:
@@ -184,19 +181,17 @@ def _shadow_review(
                 print("next: correct the read connection; do not review a remediation plan")
                 return 2
             raise
+        trail = audit_trail_for_settings(settings)
+        recorded = trail.record_report(report)
+        report = recorded.report
         _print_suite_outcome(report)
         if report.incomplete:
             return 2
-        trail = audit_trail_for_settings(settings)
-        if report.audit_event_id is None:
-            report = trail.record_report(report).report
         verify_report_integrity(report, refusing="candidate audit")
-        if report.audit_event_id is None:
-            raise RuntimeError("quality report has no persisted audit root")
         proposal = Proposal.model_validate(
             safe_proposal_for_xcom(report, run_proposal_agent(report).proposal)
         )
-        candidate = candidate_proposal_event(report, proposal, report.audit_event_id)
+        candidate = candidate_proposal_event(report, proposal, recorded.event.event_id)
         trail.append(candidate)
         try:
             prepared = prepare_plan_review(
@@ -216,7 +211,8 @@ def _shadow_review(
         render(prepared)
         return _quality_exit(report, evaluation_blocked=not prepared["evaluation"]["passed"])
     finally:
-        read_engine.dispose()
+        if read_engine is not None:
+            read_engine.dispose()
 
 
 def command_shadow() -> int:
@@ -360,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "demo":
             return command_demo(args.no_db)
         report = _report(args.no_db)
-        if not args.no_db and not report.incomplete and report.audit_event_id is None:
+        if not args.no_db:
             report = audit_trail_for_settings(get_settings()).record_report(report).report
         _print_suite_outcome(report)
         if args.command == "suite":

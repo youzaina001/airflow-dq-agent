@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.agent.runner import (
@@ -155,8 +156,60 @@ def test_environment_id_normalization() -> None:
     assert warehouse_environment_id("postgresql+psycopg://localhost:5432/warehouse?port=5433") == (
         "localhost:5433/warehouse"
     )
-    assert warehouse_environment_id("postgresql+psycopg://") == ":/"
+    assert warehouse_environment_id(
+        "postgresql+psycopg://localhost:5432/warehouse?host=h1:5433"
+    ) == ("h1:5433/warehouse")
+    assert (
+        warehouse_environment_id("postgresql+psycopg://localhost/warehouse?dbname=otherdb")
+        == "localhost:5432/otherdb"
+    )
+    assert warehouse_environment_id("postgresql+psycopg://?host=h1&dbname=db1") == "h1:5432/db1"
+    assert (
+        warehouse_environment_id(
+            "postgresql+psycopg://localhost/warehouse?HOST=h2&PORT=5433&DBNAME=other"
+        )
+        == "localhost:5432/warehouse"
+    )
+    single_tuple_url = URL.create(
+        "postgresql+psycopg",
+        host="localhost",
+        database="warehouse",
+        query={"host": ("h1",)},
+    )
+    assert warehouse_environment_id(single_tuple_url) == "h1:5432/warehouse"
+    assert warehouse_environment_id("postgresql+psycopg://[::1]/warehouse") == "::1:5432/warehouse"
     assert warehouse_environment_id("sqlite:///:memory:") == ":/:memory:"
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql+psycopg://localhost/warehouse?host=h1&host=h2",
+        "postgresql+psycopg://localhost/warehouse?host=h1,h2",
+        URL.create("postgresql+psycopg", host="h1,h2", database="wh"),
+        "postgresql+psycopg://localhost/warehouse?host=h1:5433&port=5434",
+        "postgresql+psycopg://localhost/warehouse?host=h1:notaport",
+        "postgresql+psycopg://localhost/warehouse?host=:5433",
+        "postgresql+psycopg://localhost/warehouse?host=h1:",
+        "postgresql+psycopg://localhost/warehouse?host=[::1]:5433",
+        "postgresql+psycopg://localhost/warehouse?port=5433&port=5434",
+        "postgresql+psycopg://localhost/warehouse?port=5433,5434",
+        "postgresql+psycopg://localhost/warehouse?port=notaport",
+        "postgresql+psycopg://localhost/warehouse?dbname=a&dbname=b",
+        "postgresql+psycopg://localhost/warehouse?service=myservice",
+        "postgresql+psycopg://localhost/warehouse?hostaddr=10.0.0.1",
+        "postgresql+psycopg://localhost/warehouse?host=%20",
+        URL.create("postgresql+psycopg", host="localhost", database="wh", query={"host": ""}),
+        URL.create("postgresql+psycopg", host="localhost", database="wh", query={"host": ()}),
+        "postgresql+psycopg://",
+        "postgresql+psycopg:///warehouse",
+        "postgresql+psycopg://localhost",
+        "postgresql+psycopg://localhost/",
+    ],
+)
+def test_environment_id_refuses_ambiguous_or_incomplete_postgres_urls(dsn: str | URL) -> None:
+    with pytest.raises(ValueError):
+        warehouse_environment_id(dsn)
 
 
 def test_compile_reads_resolver_environment_id_without_settings(
@@ -194,6 +247,19 @@ def test_compile_rejects_empty_resolver_environment_id() -> None:
 
     with pytest.raises(ValueError, match="non-empty string"):
         compile_remediation_plan(report, proposal, target_sets=_EmptyResolver())
+
+
+@pytest.mark.parametrize("bad_env_id", ["", "   "])
+def test_compile_rejects_empty_explicit_environment_id(bad_env_id: str) -> None:
+    report, proposal = _scoped_proposal()
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        compile_remediation_plan(
+            report,
+            proposal,
+            target_sets=_Resolver(),
+            warehouse_environment_id=bad_env_id,
+        )
 
 
 def test_postgres_target_resolver_accepts_one_warehouse_source() -> None:
@@ -241,6 +307,7 @@ def test_apply_plan_refuses_mismatched_environment_before_connecting() -> None:
         )
 
     assert other.begin_calls == 0
+    assert "warehouse_environment_id" not in inspect.signature(apply_plan).parameters
 
 
 def test_apply_plan_refuses_more_than_one_warehouse_source() -> None:

@@ -61,6 +61,14 @@ class RecordingSink:
         self.check_runs.append(report)
 
 
+class _InsertResult:
+    def __init__(self, row: tuple[object, ...] | None) -> None:
+        self._row = row
+
+    def first(self) -> tuple[object, ...] | None:
+        return self._row
+
+
 class RecordingConnection:
     def __init__(self, statements: list[tuple[str, dict[str, object]]]) -> None:
         self._statements = statements
@@ -71,8 +79,11 @@ class RecordingConnection:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def execute(self, statement: TextClause, params: dict[str, object]) -> None:
+    def execute(self, statement: TextClause, params: dict[str, object]) -> _InsertResult:
         self._statements.append((str(statement), params))
+        if "trace_id" in params:
+            return _InsertResult((params["trace_id"],))
+        return _InsertResult(None)
 
 
 class RecordingEngine:
@@ -81,10 +92,14 @@ class RecordingEngine:
     def __init__(self) -> None:
         self.statements: list[tuple[str, dict[str, object]]] = []
         self.begin_count = 0
+        self.disposed = False
 
     def begin(self) -> RecordingConnection:
         self.begin_count += 1
         return RecordingConnection(self.statements)
+
+    def dispose(self) -> None:
+        self.disposed = True
 
 
 def _capture_load_frames(monkeypatch: pytest.MonkeyPatch) -> list[Engine]:
@@ -233,6 +248,8 @@ def test_run_quality_suite_preserves_three_module_make_engine_rebinding_contract
     assert ("quality.suite", read_dsn) in calls
     assert ("traces.writer", "postgresql+psycopg://auditor:x@127.0.0.1:1/auditdb") in calls
     assert seen, "the read engine must come from the rebound quality.suite.make_engine"
+    read_engine = next(engine for module, engine in created if module == "quality.suite")
+    assert read_engine.disposed is True
     audit_engine = next(engine for module, engine in created if module == "traces.writer")
     assert audit_engine.begin_count == 1
     tables = [statement.split()[2] for statement, _ in audit_engine.statements]

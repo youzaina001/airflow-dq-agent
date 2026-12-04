@@ -14,12 +14,12 @@ import pytest
 import yaml
 from tests.settings_isolation import use_settings_without_dotenv
 
-from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import AuditEvent, QualitySuiteReport, TargetSet
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.lineage.graph import LINEAGE
 from airflow_dq_agent.quality import run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS
+from airflow_dq_agent.traces import MirrorOutcome, RecordedReport, quality_report_event
 
 
 @pytest.fixture(autouse=True)
@@ -179,14 +179,8 @@ def test_selected_registry_is_exclusive_when_bundled_dags_are_imported(
 
 
 def _invoice_report() -> QualitySuiteReport:
-    raw = run_suite_on_frames(
+    return run_suite_on_frames(
         {"invoice": pl.DataFrame({"invoice_id": [1, 2], "amount": [10.0, None]})}
-    )
-    return raw.model_copy(
-        update={
-            "audit_event_id": "existing-root",
-            "fingerprint": report_payload_fingerprint(raw),
-        }
     )
 
 
@@ -229,12 +223,18 @@ def test_shadow_dag_prepares_one_registry_and_no_decision(
             return None
 
     class _Trail:
-        def record_report(self, report: QualitySuiteReport) -> object:
-            return type("Recorded", (), {"report": report})()
-
-        def append(self, event: AuditEvent) -> object:
+        def record_report(self, report: QualitySuiteReport) -> RecordedReport:
+            event = quality_report_event(report)
             events.append(event)
-            return object()
+            return RecordedReport(
+                report=report.model_copy(update={"audit_event_id": event.event_id}),
+                event=event,
+                mirror=MirrorOutcome(ok=True),
+            )
+
+        def append(self, event: AuditEvent) -> MirrorOutcome:
+            events.append(event)
+            return MirrorOutcome(ok=True)
 
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"
@@ -257,9 +257,11 @@ def test_shadow_dag_prepares_one_registry_and_no_decision(
     assert "No Human Decision" in prepared["shadow_review"]
     assert "does not repair source data" in prepared["shadow_review"]
     assert [event.kind for event in events] == [
+        "quality_report",
         "candidate_proposal",
         "plan_compiled",
         "evaluation",
         "approval_review",
     ]
+    assert events[1].predecessor_ids == [events[0].event_id]
     assert "fact_orders.total_amount.completeness" not in CHECK_SPECS

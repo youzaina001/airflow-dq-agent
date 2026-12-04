@@ -7,12 +7,13 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
 from airflow_dq_agent.config import Settings, get_settings
+from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import AuditEvent, QualitySuiteReport
 from airflow_dq_agent.traces.lineage import quality_report_event
 from airflow_dq_agent.warehouse.db import make_engine
@@ -26,12 +27,20 @@ class AuditConflictError(ValueError):
     """Raised when an existing trace_id is reused for a different event payload or fingerprint."""
 
 
+@runtime_checkable
 class AuditSink(Protocol):
     """An append-only audit adapter at the durable lineage seam."""
 
     def append(self, event: AuditEvent) -> None: ...
 
     def record_check_runs(self, report: QualitySuiteReport) -> None: ...
+
+
+@runtime_checkable
+class AtomicAuditSink(AuditSink, Protocol):
+    """An AuditSink that persists the report event and check runs in one transaction."""
+
+    def record_report(self, report: QualitySuiteReport, event: AuditEvent) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -106,7 +115,7 @@ def _insert_trace(connection: Connection, event: AuditEvent) -> bool:
         ),
         {"trace_id": event.event_id, "kind": event.kind, "body": body},
     )
-    if result is None or result.first() is not None:
+    if result.first() is not None:
         return True
     row = connection.execute(
         text("SELECT kind, body FROM dq.traces WHERE trace_id = :trace_id"),
@@ -195,6 +204,16 @@ class PostgresAuditSink:
         never writes duplicate dq.check_runs rows, and any check-run failure rolls
         back the trace row atomically.
         """
+        expected_fingerprint = report.fingerprint or report_payload_fingerprint(report)
+        if (
+            event.kind != "quality_report"
+            or event.quality_run_id != report.run_id
+            or event.report_id != report.report_id
+            or event.report_fingerprint != expected_fingerprint
+        ):
+            raise ValueError(
+                "PostgresAuditSink.record_report requires a matching quality_report event"
+            )
         engine = self._resolve_engine()
         with engine.begin() as connection:
             if _insert_trace(connection, event):
@@ -214,7 +233,6 @@ class AuditTrail:
             raise ValueError("AuditTrail requires a Postgres audit sink when require_postgres=True")
         self._postgres = postgres
         self._jsonl_dir = jsonl_dir
-        self._require_postgres = require_postgres or (postgres is not None)
 
     def _write_jsonl(self, event: AuditEvent) -> MirrorOutcome:
         path = self._jsonl_dir / TRACE_FILENAME
@@ -241,14 +259,15 @@ class AuditTrail:
         return self._write_jsonl(event)
 
     def record_report(self, report: QualitySuiteReport) -> RecordedReport:
+        if report.audit_event_id is not None:
+            raise ValueError("quality report already has a persisted audit_event_id")
         event = quality_report_event(report)
         if self._postgres is not None:
-            record_report = getattr(self._postgres, "record_report", None)
-            if callable(record_report):
-                record_report(report, event)
+            if isinstance(self._postgres, AtomicAuditSink):
+                self._postgres.record_report(report, event)
             else:
-                self._postgres.record_check_runs(report)
                 self._postgres.append(event)
+                self._postgres.record_check_runs(report)
         recorded = report.model_copy(update={"audit_event_id": event.event_id})
         mirror = self._write_jsonl(event)
         return RecordedReport(report=recorded, event=event, mirror=mirror)
@@ -335,6 +354,7 @@ def record_quality_report(
 
 
 __all__ = [
+    "AtomicAuditSink",
     "AuditConflictError",
     "AuditSink",
     "AuditTrail",

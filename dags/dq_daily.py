@@ -8,6 +8,7 @@ from typing import Any
 
 from airflow.exceptions import AirflowSkipException
 from airflow.sdk import dag, task
+from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.agent import run_proposal_agent, safe_proposal_for_xcom
 from airflow_dq_agent.airflow_hitl import AuditedApprovalOperator
@@ -33,7 +34,11 @@ from airflow_dq_agent.traces import (
     audit_trail_for_settings,
     candidate_proposal_event,
 )
-from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
+from airflow_dq_agent.warehouse.db import (
+    WarehouseBinding,
+    make_engine,
+    raise_read_connection_failed,
+)
 
 # Synthetic demo warehouse. HITL/apply against an adopter table is
 # examples/dq_external_invoice.py, not this file with a swapped register_*.
@@ -60,7 +65,10 @@ def dq_daily() -> None:
         # XCom is durable storage, like JSONL and Postgres audit lineage. The
         # report crosses this boundary through an allow-list of named fields:
         # IDs, counts, messages, and observed columns; never sample_failures.
-        read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+        try:
+            read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+        except (SQLAlchemyError, ValueError):
+            raise_read_connection_failed()
         try:
             report = read_quality_suite(read_engine)
         finally:
@@ -102,7 +110,10 @@ def dq_daily() -> None:
         report = QualitySuiteReport.model_validate(report_data)
         proposal = Proposal.model_validate(candidate_data["proposal"])
         candidate_evaluation = EvalReport.model_validate(candidate_data["candidate_evaluation"])
-        read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+        try:
+            read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+        except (SQLAlchemyError, ValueError):
+            raise_read_connection_failed()
         try:
             trail = audit_trail_for_settings(settings)
             return prepare_plan_review(

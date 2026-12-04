@@ -8,16 +8,23 @@ from typing import Any
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.adoption import apply_governance_schema, provision_restricted_logins
-from airflow_dq_agent.demo import green_report, seed_warehouse
+from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
+from airflow_dq_agent.contracts.models import CandidateAction, Proposal, QualityEvidence, TargetSet
+from airflow_dq_agent.demo import green_report, seed_warehouse, seeded_failure_report
+from airflow_dq_agent.evals import evaluate_plan
+from airflow_dq_agent.planning import compile_remediation_plan
+from airflow_dq_agent.planning.review import build_approval_review
 from airflow_dq_agent.quality import run_quality_suite
 from airflow_dq_agent.traces import (
     AuditConflictError,
     AuditTrail,
     PostgresAuditRepository,
     PostgresAuditSink,
+    review_event,
 )
 from airflow_dq_agent.warehouse.db import make_engine
 
@@ -26,24 +33,44 @@ from airflow_dq_agent.warehouse.db import make_engine
 def test_audit_trail_report_commit_rolls_back_atomically_on_check_run_failure(
     warehouse_dsn: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     apply_governance_schema(warehouse_dsn)
     report = green_report()
     audit_engine = make_engine(warehouse_dsn)
-
-    def _fail_check_runs(connection: Connection, target: object) -> None:
-        del connection, target
-        raise RuntimeError("boom after trace insert")
-
-    monkeypatch.setattr("airflow_dq_agent.traces.writer._insert_check_runs", _fail_check_runs)
     trail = AuditTrail(
         postgres=PostgresAuditSink(engine=audit_engine),
         jsonl_dir=tmp_path,
         require_postgres=True,
     )
     try:
-        with pytest.raises(RuntimeError, match="boom after trace insert"):
+        with audit_engine.begin() as connection:
+            connection.execute(
+                text(
+                    """
+                    CREATE OR REPLACE FUNCTION dq.fail_check_runs_insert()
+                    RETURNS trigger AS $$
+                    BEGIN
+                        RAISE EXCEPTION 'simulated check_runs write failure';
+                    END;
+                    $$ LANGUAGE plpgsql
+                    """
+                )
+            )
+            connection.execute(
+                text("DROP TRIGGER IF EXISTS fail_check_runs_insert_trigger ON dq.check_runs")
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE TRIGGER fail_check_runs_insert_trigger
+                    BEFORE INSERT ON dq.check_runs
+                    FOR EACH ROW
+                    EXECUTE FUNCTION dq.fail_check_runs_insert()
+                    """
+                )
+            )
+
+        with pytest.raises(SQLAlchemyError, match="simulated check_runs write failure"):
             trail.record_report(report)
 
         with audit_engine.connect() as connection:
@@ -60,6 +87,11 @@ def test_audit_trail_report_commit_rolls_back_atomically_on_check_run_failure(
         assert check_runs == 0
         assert not (tmp_path / "agent-traces.jsonl").exists()
     finally:
+        with audit_engine.begin() as connection:
+            connection.execute(
+                text("DROP TRIGGER IF EXISTS fail_check_runs_insert_trigger ON dq.check_runs")
+            )
+            connection.execute(text("DROP FUNCTION IF EXISTS dq.fail_check_runs_insert()"))
         audit_engine.dispose()
 
 
@@ -187,3 +219,68 @@ def test_ledgerlens_three_module_make_engine_rebinding_against_postgres(
         for eng in created_engines:
             eng.dispose()
         verify_engine.dispose()
+
+
+@pytest.mark.integration
+def test_audit_trail_replays_approval_review_without_jsonb_round_trip_drift(
+    warehouse_dsn: str,
+    tmp_path: Path,
+) -> None:
+    class _StaticTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            return TargetSet(count=3, fingerprint="targets:q20-replay")
+
+    apply_governance_schema(warehouse_dsn)
+    credentials = provision_restricted_logins(warehouse_dsn)
+    audit_engine = make_engine(credentials.audit_dsn)
+    owner_engine = make_engine(warehouse_dsn)
+    raw = seeded_failure_report()
+    failed = raw.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    report = raw.model_copy(update={"checks": [failed]})
+    report = report.model_copy(update={"fingerprint": report_payload_fingerprint(report)})
+    proposal = Proposal(
+        summary="Quarantine rows with missing totals.",
+        root_cause_hypothesis="The source omitted a required value.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="quarantine_nulls",
+                evidence=[
+                    QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+                ],
+                rationale="Preserve source rows for review.",
+            )
+        ],
+        confidence=0.875,
+    )
+    plan = compile_remediation_plan(report, proposal, target_sets=_StaticTargets())
+    evaluation = evaluate_plan(plan)
+    review = build_approval_review(plan, evaluation)
+    trail = AuditTrail(
+        postgres=PostgresAuditSink(engine=audit_engine),
+        jsonl_dir=tmp_path / "jsonl",
+        require_postgres=True,
+    )
+    try:
+        recorded = trail.record_report(report)
+        review_audit = review_event(review, evaluation, recorded.event)
+        first_mirror = trail.append(review_audit)
+        replay_mirror = trail.append(review_audit)
+        assert first_mirror.ok is True
+        assert replay_mirror.ok is True
+
+        tampered = review_audit.model_copy(update={"reasons": ["conflicting-review"]})
+        with pytest.raises(AuditConflictError):
+            trail.append(tampered)
+
+        with owner_engine.connect() as connection:
+            review_count = connection.execute(
+                text("SELECT count(*) FROM dq.traces WHERE trace_id = :trace_id"),
+                {"trace_id": review_audit.event_id},
+            ).scalar_one()
+        assert review_count == 1
+    finally:
+        audit_engine.dispose()
+        owner_engine.dispose()

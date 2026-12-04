@@ -538,3 +538,45 @@ def test_dag_suite_uses_bound_read_dsn_not_process_env_or_warehouse(
     assert seen == [OVERRIDE_DSN]
     assert process_read not in seen
     assert WAREHOUSE_DSN not in seen
+
+
+def test_dag_and_live_runner_map_malformed_read_dsn_without_credential_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from airflow_dq_agent.agent import run_proposal_agent
+    from airflow_dq_agent.agent.runner import _run_live
+    from airflow_dq_agent.config import Settings
+    from airflow_dq_agent.evals import evaluate_proposal
+    from airflow_dq_agent.quality import sample_free_report
+
+    secret = "s3cret-password"
+    user = "ci-reader"
+    bad_dsn = f"postgresql+psycopg://{user}:{secret}@localhost:private-port/warehouse"
+    module, tasks = _load_dag_tasks(monkeypatch)
+    module.settings = module.settings.model_copy(update={"read_dsn": bad_dsn})
+
+    with pytest.raises(RuntimeError, match=r"^Read connection failed$") as suite_exc:
+        tasks["run_suite_task"]()
+    _assert_no_credential_leak(suite_exc.value, secret=secret, user=user, dsn=bad_dsn)
+
+    report = seeded_failure_report()
+    proposal = run_proposal_agent(report).proposal
+    candidate = {
+        "proposal": proposal.model_dump(mode="json"),
+        "candidate_event_id": "cand-event-1",
+        "candidate_evaluation": evaluate_proposal(report, proposal).model_dump(mode="json"),
+    }
+    with pytest.raises(RuntimeError, match=r"^Read connection failed$") as plan_exc:
+        tasks["prepare_plan_task"](sample_free_report(report), candidate)
+    _assert_no_credential_leak(plan_exc.value, secret=secret, user=user, dsn=bad_dsn)
+
+    live_settings = Settings(
+        _env_file=None,
+        llm_mode="live",
+        openai_api_key="test-key",
+        read_dsn=bad_dsn,
+        warehouse_dsn=WAREHOUSE_DSN,
+    )
+    with pytest.raises(RuntimeError, match=r"^Read connection failed$") as live_exc:
+        _run_live(report, live_settings)
+    _assert_no_credential_leak(live_exc.value, secret=secret, user=user, dsn=bad_dsn)

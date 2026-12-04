@@ -10,6 +10,7 @@ from airflow_dq_agent.traces.repository import (
     PostgresAuditRepository,
 )
 from airflow_dq_agent.traces.writer import (
+    AtomicAuditSink,
     AuditConflictError,
     AuditSink,
     AuditTrail,
@@ -22,6 +23,7 @@ from airflow_dq_agent.traces.writer import (
 )
 
 __all__ = [
+    "AtomicAuditSink",
     "AuditConflictError",
     "AuditSink",
     "AuditTrail",

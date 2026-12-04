@@ -1231,3 +1231,113 @@ def test_null_fill_requires_contract_compatible_value() -> None:
             params={"column": "total_amount", "fill_value": "not-a-float"},
             run_id="test-run",
         )
+
+
+def test_dry_run_refuses_missing_evaluation_audit_event_id_before_connecting() -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    scoped_report = report.model_copy(update={"checks": [failed]})
+    scoped_report = scoped_report.model_copy(
+        update={"fingerprint": report_payload_fingerprint(scoped_report)}
+    )
+    candidate = Proposal(
+        summary="Quarantine rows with missing totals.",
+        root_cause_hypothesis="The source omitted a required value.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="quarantine_nulls",
+                evidence=[
+                    QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+                ],
+                rationale="Preserve source rows for review.",
+            )
+        ],
+        confidence=0.9,
+    )
+    plan = compile_remediation_plan(scoped_report, candidate, target_sets=_TargetSets())
+    evaluation = evaluate_plan(plan)
+
+    class _BeginTrackingEngine:
+        def __init__(self) -> None:
+            self.url = make_url("postgresql+psycopg://dq:dq@localhost:5433/warehouse")
+            self.begin_calls = 0
+
+        def begin(self) -> None:
+            self.begin_calls += 1
+            raise AssertionError("engine.begin() must not be called")
+
+    tracker = _BeginTrackingEngine()
+    for bad_audit_id in (None, "", "   "):
+        missing = evaluation.model_copy(update={"audit_event_id": bad_audit_id})
+        with pytest.raises(ValueError, match="persisted predecessor audit event id"):
+            apply_plan(
+                plan,
+                missing,
+                report=scoped_report,
+                dry_run=True,
+                engine=tracker,  # type: ignore[arg-type]
+                run_id="unit-dry-run-missing-audit-id",
+            )
+    assert tracker.begin_calls == 0
+
+
+def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    scoped_report = report.model_copy(update={"checks": [failed]})
+    scoped_report = scoped_report.model_copy(
+        update={"fingerprint": report_payload_fingerprint(scoped_report)}
+    )
+    candidate = Proposal(
+        summary="Quarantine rows with missing totals.",
+        root_cause_hypothesis="The source omitted a required value.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="quarantine_nulls",
+                evidence=[
+                    QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+                ],
+                rationale="Preserve source rows for review.",
+            )
+        ],
+        confidence=0.9,
+    )
+    plan = compile_remediation_plan(scoped_report, candidate, target_sets=_TargetSets())
+    evaluation = evaluate_plan(plan).model_copy(update={"audit_event_id": "eval-event-1"})
+
+    class _DriftedTargetResolver:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def resolve_item(self, _: object, __: object) -> TargetSet:
+            return TargetSet(count=99, fingerprint="targets:drifted")
+
+        def lock_and_resolve(self, _: object, __: object) -> TargetSet:
+            return TargetSet(count=99, fingerprint="targets:drifted")
+
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _DriftedTargetResolver
+    )
+    monkeypatch.setenv("TRACES_DIR", str(tmp_path))
+
+    with pytest.raises(PermissionError, match="controlled target set changed"):
+        apply_plan(
+            plan,
+            evaluation,
+            report=scoped_report,
+            dry_run=True,
+            engine=_RecordingEngine(),  # type: ignore[arg-type]
+            run_id="unit-dry-run-drift",
+        )
+
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "agent-traces.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(events) == 1
+    assert events[0]["kind"] == "apply_failed"
+    assert events[0]["predecessor_ids"] == ["eval-event-1"]
