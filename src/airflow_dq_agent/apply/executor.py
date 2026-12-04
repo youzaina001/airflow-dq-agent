@@ -444,11 +444,7 @@ def apply_plan(
                 _refuse_consumed_admission(connection, admission)
             for item in executable:
                 try:
-                    actual_targets = (
-                        resolver.resolve_item(connection, item)
-                        if dry_run
-                        else resolver.lock_and_resolve(connection, item)
-                    )
+                    actual_targets = resolver.recheck(connection, item)
                 except TargetSetLimitExceededError as exc:
                     raise PermissionError(
                         "Refusing apply: controlled target set changed after plan compilation"

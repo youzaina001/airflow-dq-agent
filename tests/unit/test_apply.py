@@ -83,10 +83,7 @@ class _MatchingTargetResolver:
     def __init__(self, **_: object) -> None:
         pass
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        return item.target_set  # type: ignore[union-attr]
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         return item.target_set  # type: ignore[union-attr]
 
 
@@ -190,11 +187,7 @@ class _LockBoomResolver:
     def __init__(self, **_: object) -> None:
         pass
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        del item
-        raise AssertionError("mutation apply must lock, not resolve")
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         del item
         raise RuntimeError("lock failed before mutation")
 
@@ -988,11 +981,7 @@ def test_expiry_after_target_resolution_refuses_without_writing(
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, item: object) -> TargetSet:
-            del item
-            raise AssertionError("mutation apply must lock, not resolve")
-
-        def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+        def recheck(self, _: object, item: object) -> TargetSet:
             target = item.target_set  # type: ignore[union-attr]
             resolved["done"] = True
             return target
@@ -1128,10 +1117,7 @@ def test_a_refusal_that_only_mentions_expiry_is_not_an_expired_admission(
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, item: object) -> TargetSet:
-            raise AssertionError("mutation apply must lock, not resolve")
-
-        def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+        def recheck(self, _: object, item: object) -> TargetSet:
             raise PermissionError("Refusing apply: apply admission has expired")
 
     monkeypatch.setattr(
@@ -1433,10 +1419,7 @@ def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, __: object) -> TargetSet:
-            return TargetSet(count=99, fingerprint="targets:drifted")
-
-        def lock_and_resolve(self, _: object, __: object) -> TargetSet:
+        def recheck(self, _: object, __: object) -> TargetSet:
             return TargetSet(count=99, fingerprint="targets:drifted")
 
     monkeypatch.setattr(
@@ -1478,10 +1461,7 @@ def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, __: object) -> TargetSet:
-            raise TargetSetLimitExceededError("target set for fact_orders exceeded safety cap")
-
-        def lock_and_resolve(self, _: object, __: object) -> TargetSet:
+        def recheck(self, _: object, __: object) -> TargetSet:
             raise TargetSetLimitExceededError("target set for fact_orders exceeded safety cap")
 
     monkeypatch.setattr(

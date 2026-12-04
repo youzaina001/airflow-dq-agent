@@ -92,10 +92,7 @@ class _ParamsDerivedTargetResolver:
             params = {}
         return _target_set_from_received_params(params)
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        return self._resolve(item)
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         return self._resolve(item)
 
 
@@ -136,10 +133,7 @@ class _MatchingTargetResolver:
     def __init__(self, **_: object) -> None:
         pass
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        return item.target_set  # type: ignore[union-attr]
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         return item.target_set  # type: ignore[union-attr]
 
 

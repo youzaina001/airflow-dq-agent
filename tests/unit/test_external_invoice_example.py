@@ -155,7 +155,7 @@ def test_apply_target_recheck_does_not_require_row_lock_privilege() -> None:
 
     PostgresTargetSetResolver(
         dsn="postgresql+psycopg://dq_apply_login:x@localhost:5433/warehouse"
-    ).lock_and_resolve(_Connection(), item)  # type: ignore[arg-type]
+    ).recheck(_Connection(), item)  # type: ignore[arg-type]
 
     assert recorded
     sql = recorded[0].upper()
