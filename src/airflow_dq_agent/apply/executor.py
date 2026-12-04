@@ -29,14 +29,8 @@ from airflow_dq_agent.contracts.models import (
     QualitySuiteReport,
     RemediationPlan,
 )
-from airflow_dq_agent.planning.integrity import (
-    verify_admission_integrity,
-    verify_evaluation_integrity,
-    verify_executable_params,
-    verify_plan_integrity,
-    verify_report_integrity,
-)
-from airflow_dq_agent.planning.policy_snapshot import verify_policy_snapshot
+from airflow_dq_agent.planning.authorization import authorize_apply, authorize_dry_run
+from airflow_dq_agent.planning.integrity import verify_executable_params, verify_plan_integrity
 from airflow_dq_agent.planning.targets import (
     PostgresTargetSetResolver,
     TargetSetLimitExceededError,
@@ -213,53 +207,6 @@ def _recover_committed_result(
     )
 
 
-def _require_plan_admission(
-    plan: RemediationPlan,
-    evaluation: EvalReport,
-    admission: ApplyAdmission,
-    *,
-    report: QualitySuiteReport,
-    connection: object | None = None,
-) -> None:
-    if plan.blocked or any(not isinstance(item, ExecutablePlanItem) for item in plan.items):
-        raise PermissionError("Refusing apply: remediation plan is blocked")
-    if not evaluation.passed:
-        raise PermissionError("Refusing apply: remediation-plan evaluation did not pass")
-    verify_report_integrity(report, refusing="apply")
-    verify_plan_integrity(plan, refusing="apply")
-    verify_evaluation_integrity(plan, evaluation, refusing="apply")
-    verify_admission_integrity(plan, evaluation, admission, refusing="apply")
-    verify_policy_snapshot(plan, admission=admission, refusing="apply", after="admission")
-    verify_executable_params(plan, report=report, refusing="apply")
-    if not admission.decision_event_id.strip():
-        raise ValueError("apply_plan requires a persisted predecessor audit event id")
-    if connection is not None:
-        _refuse_consumed_admission(connection, admission)
-
-
-def _require_dry_run(
-    plan: RemediationPlan,
-    evaluation: EvalReport,
-    *,
-    report: QualitySuiteReport,
-    admission: ApplyAdmission | None = None,
-) -> None:
-    if plan.blocked or any(not isinstance(item, ExecutablePlanItem) for item in plan.items):
-        raise PermissionError("Refusing dry run: remediation plan is blocked")
-    if not evaluation.passed:
-        raise PermissionError("Refusing dry run: remediation-plan evaluation did not pass")
-    verify_report_integrity(report, refusing="dry run")
-    verify_plan_integrity(plan, refusing="dry run")
-    verify_evaluation_integrity(plan, evaluation, refusing="dry run")
-    verify_policy_snapshot(plan, refusing="dry run", after="evaluation")
-    verify_executable_params(plan, report=report, refusing="dry run")
-    predecessor_id = (
-        admission.decision_event_id if admission is not None else evaluation.audit_event_id
-    )
-    if not predecessor_id or not predecessor_id.strip():
-        raise ValueError("apply_plan dry run requires a persisted predecessor audit event id")
-
-
 def _result_fingerprint(
     plan: RemediationPlan,
     admission: ApplyAdmission | None,
@@ -434,11 +381,18 @@ def apply_plan(
     if sum(value is not None for value in (binding, engine, dsn)) > 1:
         raise ValueError("apply_plan accepts one of binding, engine, or dsn")
     if dry_run:
-        _require_dry_run(plan, evaluation, report=report, admission=admission)
+        authorize_dry_run(
+            plan,
+            evaluation,
+            report=report,
+            predecessor_event_id=(
+                admission.decision_event_id if admission is not None else evaluation.audit_event_id
+            ),
+        )
     else:
         if admission is None:
             raise PermissionError("Refusing apply: mutation requires an apply admission")
-        _require_plan_admission(plan, evaluation, admission, report=report)
+        authorize_apply(plan, evaluation, admission, report=report)
     resolved_binding = _resolve_apply_binding(binding=binding, engine=engine, dsn=dsn)
     if not dry_run:
         assert admission is not None
@@ -480,13 +434,8 @@ def apply_plan(
             if not dry_run:
                 assert admission is not None
                 _arm_admission_deadline(connection, admission, clock=clock, now=now)
-                _require_plan_admission(
-                    plan,
-                    evaluation,
-                    admission,
-                    report=report,
-                    connection=connection,
-                )
+                authorize_apply(plan, evaluation, admission, report=report)
+                _refuse_consumed_admission(connection, admission)
             for item in executable:
                 try:
                     actual_targets = (
