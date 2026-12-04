@@ -198,14 +198,13 @@ def apply_result_event(
         kind = "dry_run"
     else:
         kind = "apply_succeeded"
+    predecessor_id = admission.decision_event_id if admission else evaluation.audit_event_id
+    if not predecessor_id or not predecessor_id.strip():
+        raise ValueError("apply_result_event requires a persisted predecessor audit event id")
     return _event(
         kind,
         quality_run_id=plan.quality_run_id,
-        predecessor_ids=[
-            admission.decision_event_id
-            if admission
-            else (evaluation.audit_event_id or evaluation.evaluation_id)
-        ],
+        predecessor_ids=[predecessor_id],
         plan_id=plan.plan_id,
         plan_fingerprint=plan.fingerprint,
         policy_fingerprint=admission.policy_fingerprint if admission else plan.policy_fingerprint,

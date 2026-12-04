@@ -14,12 +14,12 @@ import pytest
 import yaml
 from tests.settings_isolation import use_settings_without_dotenv
 
-from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import AuditEvent, QualitySuiteReport, TargetSet
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.lineage.graph import LINEAGE
 from airflow_dq_agent.quality import run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS
+from airflow_dq_agent.traces import MirrorOutcome, RecordedReport, quality_report_event
 
 
 @pytest.fixture(autouse=True)
@@ -179,14 +179,8 @@ def test_selected_registry_is_exclusive_when_bundled_dags_are_imported(
 
 
 def _invoice_report() -> QualitySuiteReport:
-    raw = run_suite_on_frames(
+    return run_suite_on_frames(
         {"invoice": pl.DataFrame({"invoice_id": [1, 2], "amount": [10.0, None]})}
-    )
-    return raw.model_copy(
-        update={
-            "audit_event_id": "existing-root",
-            "fingerprint": report_payload_fingerprint(raw),
-        }
     )
 
 
@@ -221,15 +215,39 @@ def test_shadow_dag_prepares_one_registry_and_no_decision(
     }
     events: list[AuditEvent] = []
 
+    class _FakeEngine:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+
+        def dispose(self) -> None:
+            return None
+
+    class _Trail:
+        def record_report(self, report: QualitySuiteReport) -> RecordedReport:
+            event = quality_report_event(report)
+            events.append(event)
+            return RecordedReport(
+                report=report.model_copy(update={"audit_event_id": event.event_id}),
+                event=event,
+                mirror=MirrorOutcome(ok=True),
+            )
+
+        def append(self, event: AuditEvent) -> MirrorOutcome:
+            events.append(event)
+            return MirrorOutcome(ok=True)
+
     class Targets:
-        def __init__(self, *, dsn: str) -> None:
-            assert dsn.startswith("postgresql+psycopg://reader")
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def __init__(self, *, binding: object) -> None:
+            assert binding.engine.dsn.startswith("postgresql+psycopg://reader")  # type: ignore[attr-defined]
 
         def resolve(self, **_: object) -> TargetSet:
             return TargetSet(count=1, fingerprint="targets:invoice")
 
-    monkeypatch.setattr(module, "run_quality_suite", lambda dsn: _invoice_report())
-    monkeypatch.setattr(module, "append_event", events.append)
+    monkeypatch.setattr(module, "make_engine", _FakeEngine)
+    monkeypatch.setattr(module, "read_quality_suite", lambda _engine: _invoice_report())
+    monkeypatch.setattr(module, "audit_trail_for_settings", lambda _settings: _Trail())
     monkeypatch.setattr(module, "PostgresTargetSetResolver", Targets)
     report = tasks["run_suite_task"]()
     proposal = tasks["propose_task"](report)
@@ -239,9 +257,11 @@ def test_shadow_dag_prepares_one_registry_and_no_decision(
     assert "No Human Decision" in prepared["shadow_review"]
     assert "does not repair source data" in prepared["shadow_review"]
     assert [event.kind for event in events] == [
+        "quality_report",
         "candidate_proposal",
         "plan_compiled",
         "evaluation",
         "approval_review",
     ]
+    assert events[1].predecessor_ids == [events[0].event_id]
     assert "fact_orders.total_amount.completeness" not in CHECK_SPECS

@@ -16,6 +16,7 @@ _EXTRA_FILES = (
     "src/airflow_dq_agent/hitl.py",
     "src/airflow_dq_agent/airflow_hitl.py",
     "src/airflow_dq_agent/agent/sanitize.py",
+    "src/airflow_dq_agent/warehouse/db.py",
 )
 
 

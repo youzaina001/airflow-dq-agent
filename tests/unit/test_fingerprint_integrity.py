@@ -69,6 +69,8 @@ NOW = datetime(2026, 8, 30, tzinfo=UTC)
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:orders-null-v1")
 
@@ -1170,7 +1172,8 @@ def test_plan_and_admission_fingerprint_payloads_omit_dsn_secrets(
     monkeypatch.setenv("WAREHOUSE_DSN", secret_dsn)
     assert warehouse_environment_id(secret_dsn) == "localhost:5433/warehouse"
     assert secret not in warehouse_environment_id(secret_dsn)
-    assert warehouse_environment_id("postgresql+psycopg://") == ":/"
+    with pytest.raises(ValueError):
+        warehouse_environment_id("postgresql+psycopg://")
 
     captured: list[object] = []
     original = canonical_fingerprint

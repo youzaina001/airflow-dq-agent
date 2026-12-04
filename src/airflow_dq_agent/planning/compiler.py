@@ -10,7 +10,6 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent import check_policy
-from airflow_dq_agent.config import get_settings
 from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
 from airflow_dq_agent.contracts.models import (
     CandidateAction,
@@ -24,14 +23,14 @@ from airflow_dq_agent.contracts.models import (
 from airflow_dq_agent.planning.integrity import (
     plan_payload_fingerprint,
 )
-from airflow_dq_agent.planning.integrity import (
-    warehouse_environment_id as environment_id_from_dsn,
-)
 from airflow_dq_agent.planning.policy_snapshot import policy_snapshot_fingerprint
 
 
 class TargetSetResolver(Protocol):
     """The seam that obtains an exact, non-durable remediation target summary."""
+
+    @property
+    def warehouse_environment_id(self) -> str: ...
 
     def resolve(
         self,
@@ -185,15 +184,13 @@ def compile_remediation_plan(
     )
     candidate_fingerprint = canonical_fingerprint(candidate)
     plan_id = uuid4().hex
-    if warehouse_environment_id is not None:
-        bound_environment_id = warehouse_environment_id
-    else:
-        inferred = getattr(target_sets, "warehouse_environment_id", None)
-        bound_environment_id = (
-            inferred
-            if isinstance(inferred, str) and inferred
-            else environment_id_from_dsn(get_settings().warehouse_dsn)
-        )
+    bound_environment_id = (
+        warehouse_environment_id
+        if warehouse_environment_id is not None
+        else target_sets.warehouse_environment_id
+    )
+    if not isinstance(bound_environment_id, str) or not bound_environment_id.strip():
+        raise ValueError("warehouse_environment_id must be a non-empty string")
     plan_fingerprint = plan_payload_fingerprint(
         plan_id=plan_id,
         quality_run_id=report.run_id,

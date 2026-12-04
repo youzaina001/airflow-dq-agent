@@ -23,6 +23,8 @@ def _default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:preparation")
 
@@ -153,6 +155,8 @@ def test_blocked_preparation_keeps_controlled_reason_and_sample_free_review() ->
     events: list[AuditEvent] = []
 
     class FailingTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             raise ValueError("secret sampled row")
 

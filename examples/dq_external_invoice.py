@@ -17,6 +17,7 @@ from typing import Any
 
 from airflow.exceptions import AirflowSkipException
 from airflow.sdk import dag, task
+from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.adoption import register_external_invoice
 from airflow_dq_agent.agent import run_proposal_agent, safe_proposal_for_xcom
@@ -36,9 +37,17 @@ from airflow_dq_agent.planning.admission import create_apply_admission
 from airflow_dq_agent.planning.integrity import verify_report_integrity
 from airflow_dq_agent.planning.preparation import CandidateEvaluationFailed, prepare_plan_review
 from airflow_dq_agent.planning.targets import PostgresTargetSetResolver
-from airflow_dq_agent.quality import run_quality_suite, sample_free_report
-from airflow_dq_agent.traces import PostgresAuditRepository, append_event, candidate_proposal_event
-from airflow_dq_agent.warehouse.db import make_engine
+from airflow_dq_agent.quality import read_quality_suite, sample_free_report
+from airflow_dq_agent.traces import (
+    PostgresAuditRepository,
+    audit_trail_for_settings,
+    candidate_proposal_event,
+)
+from airflow_dq_agent.warehouse.db import (
+    WarehouseBinding,
+    make_engine,
+    raise_read_connection_failed,
+)
 
 settings = get_settings()
 if settings.registry_path is None:
@@ -64,7 +73,16 @@ def dq_external_invoice() -> None:
         # XCom is durable storage, like JSONL and Postgres audit lineage. The
         # report crosses this boundary through an allow-list of named fields:
         # IDs, counts, messages, and observed columns; never sample_failures.
-        return sample_free_report(run_quality_suite(settings.read_dsn or settings.warehouse_dsn))
+        try:
+            read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+        except (SQLAlchemyError, ValueError):
+            raise_read_connection_failed()
+        try:
+            report = read_quality_suite(read_engine)
+        finally:
+            read_engine.dispose()
+        recorded = audit_trail_for_settings(settings).record_report(report).report
+        return sample_free_report(recorded)
 
     @task
     def propose_task(report_data: dict[str, Any]) -> dict[str, Any]:
@@ -82,7 +100,7 @@ def dq_external_invoice() -> None:
         if report.audit_event_id is None:
             raise RuntimeError("quality report has no persisted audit root")
         event = candidate_proposal_event(report, proposal, report.audit_event_id)
-        append_event(event)
+        audit_trail_for_settings(settings).append(event)
         candidate_evaluation = evaluate_proposal(report, proposal)
         return {
             "proposal": proposal.model_dump(mode="json"),
@@ -98,19 +116,24 @@ def dq_external_invoice() -> None:
         proposal = Proposal.model_validate(candidate_data["proposal"])
         candidate_evaluation = EvalReport.model_validate(candidate_data["candidate_evaluation"])
         try:
+            read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+        except (SQLAlchemyError, ValueError):
+            raise_read_connection_failed()
+        try:
+            trail = audit_trail_for_settings(settings)
             return prepare_plan_review(
                 report,
                 proposal,
                 candidate_evaluation=candidate_evaluation,
                 candidate_event_id=str(candidate_data["candidate_event_id"]),
-                target_sets=PostgresTargetSetResolver(
-                    engine=make_engine(settings.read_dsn or settings.warehouse_dsn)
-                ),
-                persist=append_event,
+                target_sets=PostgresTargetSetResolver(binding=WarehouseBinding(read_engine)),
+                persist=trail.append,
                 ttl=settings.apply_admission_ttl,
             )
         except CandidateEvaluationFailed as exc:
             raise AirflowSkipException(str(exc)) from exc
+        finally:
+            read_engine.dispose()
 
     report = run_suite_task()
     proposal = propose_task(report)
@@ -141,14 +164,18 @@ def dq_external_invoice() -> None:
         parsed_decision = HumanDecision.model_validate(decision_data)
         if parsed_decision.decision in {"Reject", "Timeout"}:
             raise AirflowSkipException("HITL did not approve this remediation plan")
-        return create_apply_admission(
-            plan,
-            evaluation,
-            parsed_decision,
-            report=report,
-            ttl=settings.apply_admission_ttl,
-            audit_repository=PostgresAuditRepository(settings.audit_dsn or settings.warehouse_dsn),
-        ).model_dump(mode="json")
+        audit_engine = make_engine(settings.audit_dsn or settings.warehouse_dsn)
+        try:
+            return create_apply_admission(
+                plan,
+                evaluation,
+                parsed_decision,
+                report=report,
+                ttl=settings.apply_admission_ttl,
+                audit_repository=PostgresAuditRepository(engine=audit_engine),
+            ).model_dump(mode="json")
+        finally:
+            audit_engine.dispose()
 
     @task(retries=2, retry_delay=timedelta(seconds=5))
     def apply_after_admission_task(
@@ -162,14 +189,18 @@ def dq_external_invoice() -> None:
         plan = RemediationPlan.model_validate(evaluation_data["plan"])
         evaluation = EvalReport.model_validate(evaluation_data["evaluation"])
         admission = ApplyAdmission.model_validate(admission_data)
-        result = apply_plan(
-            plan,
-            evaluation,
-            admission,
-            report=report,
-            dry_run=False,
-            engine=make_engine(settings.apply_dsn or settings.warehouse_dsn),
-        )
+        apply_engine = make_engine(settings.apply_dsn or settings.warehouse_dsn)
+        try:
+            result = apply_plan(
+                plan,
+                evaluation,
+                admission,
+                report=report,
+                dry_run=False,
+                binding=WarehouseBinding(apply_engine),
+            )
+        finally:
+            apply_engine.dispose()
         return result.model_dump(mode="json")
 
     approval_gate = require_approval(evaluated)

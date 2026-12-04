@@ -8,6 +8,7 @@ errors.
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.catalog import service as catalog
@@ -148,9 +150,15 @@ def _load_replay(path: Path) -> Proposal:
 
 
 def sample_failing_rows(
-    check_id: str, limit: int = 20, *, dsn: str | None = None
+    check_id: str,
+    limit: int = 20,
+    *,
+    dsn: str | None = None,
+    engine: Engine | None = None,
 ) -> list[dict[str, Any]]:
     """Run one check registry sample query, never caller-provided SQL."""
+    if dsn is not None and engine is not None:
+        raise ValueError("sample_failing_rows accepts one of dsn or engine, not both")
     if check_id not in CHECK_SPECS:
         raise KeyError(f"Unknown allow-listed check_id {check_id!r}")
     if not 1 <= limit <= 100:
@@ -159,19 +167,24 @@ def sample_failing_rows(
     if not spec.sample_sql:
         return []
     try:
-        engine = make_engine(resolve_read_dsn(dsn))
-        with engine.connect() as connection:
+        read_engine = engine if engine is not None else make_engine(resolve_read_dsn(dsn))
+        with read_engine.connect() as connection:
             result = connection.execute(text(spec.sample_sql), {"limit": limit})
             return [dict(row) for row in result.mappings()]
     except (SQLAlchemyError, ValueError):
         raise_read_connection_failed()
 
 
-def get_observed_schema(table: str, *, dsn: str | None = None) -> dict[str, str]:
+def get_observed_schema(
+    table: str, *, dsn: str | None = None, engine: Engine | None = None
+) -> dict[str, str]:
     """Return observed column names/types for a contracted table."""
+    if dsn is not None and engine is not None:
+        raise ValueError("get_observed_schema accepts one of dsn or engine, not both")
     contract = get_table_contract(table)
     try:
-        inspector = inspect(make_engine(resolve_read_dsn(dsn)))
+        read_engine = engine if engine is not None else make_engine(resolve_read_dsn(dsn))
+        inspector = inspect(read_engine)
         return {
             str(column["name"]): str(column["type"])
             for column in inspector.get_columns(contract.table, schema=contract.schema_name)
@@ -190,21 +203,68 @@ def _get_observed_schema_tool(table: str) -> dict[str, str]:
     return get_observed_schema(table)
 
 
-def _tool_functions() -> list[Callable[..., Any]]:
-    return [
-        catalog.list_tables,
-        catalog.get_table_contract,
-        catalog.list_checks,
-        catalog.get_check,
-        catalog.get_lineage,
-        catalog.list_remediations,
-        catalog.get_remediation,
-        _sample_failing_rows_tool,
-        _get_observed_schema_tool,
+def _sample_failing_rows_for_engine(
+    engine: Engine | None, check_id: str, limit: int = 20
+) -> list[dict[str, Any]]:
+    """Read rows from a declared failing-check sample using the bound read engine."""
+    return sample_failing_rows(check_id, limit, engine=engine)
+
+
+def _get_observed_schema_for_engine(engine: Engine | None, table: str) -> dict[str, str]:
+    """Read observed schema for one contracted table using the bound read engine."""
+    return get_observed_schema(table, engine=engine)
+
+
+def _bind_read_tool(
+    function: Callable[..., Any], read_engine: Engine | None, *, name: str
+) -> Callable[..., Any]:
+    """Bind the read engine positionally without exposing it in the tool schema.
+
+    functools.update_wrapper is deliberately avoided: pydantic-ai unwraps
+    __wrapped__ when generating JSON schemas and would reject the Engine
+    parameter, while FunctionToolset requires __name__ on added functions.
+    """
+    bound = functools.partial(function, read_engine)
+    bound.__name__ = name  # type: ignore[attr-defined]
+    bound.__qualname__ = name  # type: ignore[attr-defined]
+    bound.__doc__ = function.__doc__
+    return bound
+
+
+def _tool_functions(read_engine: Engine | None = None) -> list[tuple[Callable[..., Any], str]]:
+    functions: list[tuple[Callable[..., Any], str]] = [
+        (catalog.list_tables, "list_tables"),
+        (catalog.get_table_contract, "get_table_contract"),
+        (catalog.list_checks, "list_checks"),
+        (catalog.get_check, "get_check"),
+        (catalog.get_lineage, "get_lineage"),
+        (catalog.list_remediations, "list_remediations"),
+        (catalog.get_remediation, "get_remediation"),
     ]
+    if read_engine is None:
+        functions.append((_sample_failing_rows_tool, "sample_failing_rows"))
+        functions.append((_get_observed_schema_tool, "get_observed_schema"))
+    else:
+        functions.append(
+            (
+                _bind_read_tool(
+                    _sample_failing_rows_for_engine, read_engine, name="sample_failing_rows"
+                ),
+                "sample_failing_rows",
+            )
+        )
+        functions.append(
+            (
+                _bind_read_tool(
+                    _get_observed_schema_for_engine, read_engine, name="get_observed_schema"
+                ),
+                "get_observed_schema",
+            )
+        )
+    return functions
 
 
-def build_read_only_toolset() -> Any:
+def build_read_only_toolset(read_engine: Engine | None = None) -> Any:
     """Create PydanticAI's FunctionToolset using only deterministic read functions."""
     try:
         from pydantic_ai.toolsets import FunctionToolset
@@ -212,11 +272,7 @@ def build_read_only_toolset() -> Any:
         raise RuntimeError("Live mode requires pydantic-ai") from exc
 
     toolset = FunctionToolset()
-    for function in _tool_functions():
-        tool_name = {
-            "_sample_failing_rows_tool": "sample_failing_rows",
-            "_get_observed_schema_tool": "get_observed_schema",
-        }.get(function.__name__, function.__name__)
+    for function, tool_name in _tool_functions(read_engine):
         toolset.add_function(function, name=tool_name)
     return toolset
 
@@ -237,16 +293,22 @@ def _run_live(report: QualitySuiteReport, settings: Settings) -> AgentRun:
     model = OpenAIChatModel(model_name, provider=provider)
     prompt = build_prompt(report)
     try:
+        read_engine = make_engine(settings.read_dsn or settings.warehouse_dsn)
+    except (SQLAlchemyError, ValueError):
+        raise_read_connection_failed()
+    try:
         agent = Agent(
             model,
             output_type=Proposal,
             system_prompt=SYSTEM_PROMPT,
-            toolsets=[build_read_only_toolset()],
+            toolsets=[build_read_only_toolset(read_engine=read_engine)],
         )
         result = agent.run_sync(prompt)
         proposal = Proposal.model_validate(result.output)
     except Exception as exc:  # pragma: no cover - network/model behavior is deployment-specific
         raise RuntimeError("Live proposal failed closed; no proposal was produced") from exc
+    finally:
+        read_engine.dispose()
     return AgentRun(proposal=proposal, prompt=prompt, tool_calls=[], llm_mode="live")
 
 

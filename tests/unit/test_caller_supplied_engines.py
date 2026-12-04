@@ -61,6 +61,14 @@ class RecordingSink:
         self.check_runs.append(report)
 
 
+class _InsertResult:
+    def __init__(self, row: tuple[object, ...] | None) -> None:
+        self._row = row
+
+    def first(self) -> tuple[object, ...] | None:
+        return self._row
+
+
 class RecordingConnection:
     def __init__(self, statements: list[tuple[str, dict[str, object]]]) -> None:
         self._statements = statements
@@ -71,8 +79,11 @@ class RecordingConnection:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def execute(self, statement: TextClause, params: dict[str, object]) -> None:
+    def execute(self, statement: TextClause, params: dict[str, object]) -> _InsertResult:
         self._statements.append((str(statement), params))
+        if "trace_id" in params:
+            return _InsertResult((params["trace_id"],))
+        return _InsertResult(None)
 
 
 class RecordingEngine:
@@ -80,9 +91,15 @@ class RecordingEngine:
 
     def __init__(self) -> None:
         self.statements: list[tuple[str, dict[str, object]]] = []
+        self.begin_count = 0
+        self.disposed = False
 
     def begin(self) -> RecordingConnection:
+        self.begin_count += 1
         return RecordingConnection(self.statements)
+
+    def dispose(self) -> None:
+        self.disposed = True
 
 
 def _capture_load_frames(monkeypatch: pytest.MonkeyPatch) -> list[Engine]:
@@ -186,11 +203,60 @@ def test_postgres_sink_writes_through_the_supplied_engine() -> None:
 
     event = record_quality_report(green_report(), audit_sink=sink)
 
+    assert engine.begin_count == 1
     tables = [statement.split()[2] for statement, _ in engine.statements]
     assert set(tables) == {"dq.check_runs", "dq.traces"}
-    assert engine.statements[-1][1]["trace_id"] == event.event_id
+    trace_statements = [
+        params for statement, params in engine.statements if "dq.traces" in statement
+    ]
+    assert len(trace_statements) == 1
+    assert trace_statements[0]["trace_id"] == event.event_id
 
 
 def test_postgres_sink_refuses_both_dsn_and_engine() -> None:
     with pytest.raises(ValueError, match="PostgresAuditSink"):
         PostgresAuditSink("postgresql://x/y", engine=cast(Engine, RecordingEngine()))
+
+
+def test_run_quality_suite_preserves_three_module_make_engine_rebinding_contract(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """LedgerLens rebinds make_engine in warehouse.db, quality.suite, and traces.writer."""
+    monkeypatch.setenv("TRACE_POSTGRES", "true")
+    monkeypatch.setenv("APPLY_MODE", "off")
+    monkeypatch.setenv("AUDIT_DSN", "postgresql+psycopg://auditor:x@127.0.0.1:1/auditdb")
+    seen = _capture_load_frames(monkeypatch)
+    read_dsn = "postgresql+psycopg://reader:x@127.0.0.1:1/readdb"
+    calls: list[tuple[str, str | None]] = []
+    created: list[tuple[str, RecordingEngine]] = []
+
+    def _wrapper(module: str) -> Any:
+        def _make_engine(dsn: str | None = None) -> Engine:
+            calls.append((module, dsn))
+            engine = RecordingEngine()
+            created.append((module, engine))
+            return cast(Engine, engine)
+
+        return _make_engine
+
+    monkeypatch.setattr("airflow_dq_agent.warehouse.db.make_engine", _wrapper("warehouse.db"))
+    monkeypatch.setattr(f"{SUITE}.make_engine", _wrapper("quality.suite"))
+    monkeypatch.setattr(f"{WRITER}.make_engine", _wrapper("traces.writer"))
+
+    report = run_quality_suite(read_dsn)
+
+    assert ("quality.suite", read_dsn) in calls
+    assert ("traces.writer", "postgresql+psycopg://auditor:x@127.0.0.1:1/auditdb") in calls
+    assert seen, "the read engine must come from the rebound quality.suite.make_engine"
+    read_engine = next(engine for module, engine in created if module == "quality.suite")
+    assert read_engine.disposed is True
+    audit_engine = next(engine for module, engine in created if module == "traces.writer")
+    assert audit_engine.begin_count == 1
+    tables = [statement.split()[2] for statement, _ in audit_engine.statements]
+    assert "dq.traces" in tables
+    assert "dq.check_runs" in tables
+    trace_params = next(
+        params for statement, params in audit_engine.statements if "dq.traces" in statement
+    )
+    assert trace_params["trace_id"] == report.audit_event_id
+    assert len(_jsonl_lines(tmp_path)) == 1

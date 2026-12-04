@@ -48,6 +48,8 @@ def _write_scope(repo_root: Path) -> None:
     (package / "cli.py").write_text("x = 1\n", encoding="utf-8")
     (package / "agent").mkdir()
     (package / "agent" / "sanitize.py").write_text("x = 1\n", encoding="utf-8")
+    (package / "warehouse").mkdir()
+    (package / "warehouse" / "db.py").write_text("x = 1\n", encoding="utf-8")
     (package / "agent" / "runner.py").write_text("x = 1\n", encoding="utf-8")
     for name in ("action_definitions.py", "check_policy.py", "hitl.py", "airflow_hitl.py"):
         (package / name).write_text("x = 1\n", encoding="utf-8")
@@ -134,6 +136,7 @@ def test_expected_paths_include_new_files_in_scope(tmp_path: Path) -> None:
     assert "src/airflow_dq_agent/cli.py" not in paths
     assert "src/airflow_dq_agent/agent/runner.py" not in paths
     assert "src/airflow_dq_agent/agent/sanitize.py" in paths
+    assert "src/airflow_dq_agent/warehouse/db.py" in paths
     for name in ("action_definitions.py", "check_policy.py", "hitl.py", "airflow_hitl.py"):
         assert f"src/airflow_dq_agent/{name}" in paths
 

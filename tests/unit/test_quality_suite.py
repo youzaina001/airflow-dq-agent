@@ -191,6 +191,8 @@ def test_dropped_column_returns_report_with_error_and_schema_drift() -> None:
     assert report.check_ids == set(CHECK_SPECS)
 
     class _NoTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             raise AssertionError("ERROR checks must not resolve a target set")
 

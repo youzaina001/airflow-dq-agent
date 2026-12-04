@@ -154,8 +154,10 @@ def test_demo_refuses_incomplete_checking(
     assert "do not review a remediation plan" in output
 
 
-@pytest.mark.parametrize("outcome", ["passing", "blocked", "audit_failed", "incomplete"])
-def test_shadow_uses_existing_report_root_and_persists_sample_free_review(
+@pytest.mark.parametrize(
+    "outcome", ["passing", "blocked", "report_audit_failed", "audit_failed", "incomplete"]
+)
+def test_shadow_records_report_root_and_persists_sample_free_review(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     outcome: str,
@@ -165,48 +167,108 @@ def test_shadow_uses_existing_report_root_and_persists_sample_free_review(
     from airflow_dq_agent import cli
     from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
     from airflow_dq_agent.contracts.models import AuditEvent, TargetSet
+    from airflow_dq_agent.traces import MirrorOutcome, RecordedReport, quality_report_event
 
     raw = _error_report() if outcome == "incomplete" else seeded_failure_report()
-    report = raw.model_copy(
-        update={"audit_event_id": "existing-root", "fingerprint": report_payload_fingerprint(raw)}
-    )
+    report = raw.model_copy(update={"fingerprint": report_payload_fingerprint(raw)})
+    assert report.audit_event_id is None
     monkeypatch.setenv("LLM_MODE", "stub")
     monkeypatch.setenv("READ_DSN", "postgresql+psycopg://reader:x@localhost/warehouse")
-    monkeypatch.setattr(cli, "run_quality_suite", lambda dsn: report)
+
+    class _FakeEngine:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+            self.disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    read_engine = _FakeEngine("postgresql+psycopg://reader:x@localhost/warehouse")
+    monkeypatch.setattr(cli, "make_engine", lambda dsn: read_engine)
+    monkeypatch.setattr(cli, "read_quality_suite", lambda engine: report)
     events: list[AuditEvent] = []
 
-    def persist(event: AuditEvent) -> None:
-        if outcome == "audit_failed":
-            raise RuntimeError("secret audit failure")
-        events.append(event)
+    class _Trail:
+        def record_report(self, item: QualitySuiteReport) -> RecordedReport:
+            if outcome == "report_audit_failed":
+                raise RuntimeError("secret audit failure")
+            event = quality_report_event(item)
+            events.append(event)
+            return RecordedReport(
+                report=item.model_copy(update={"audit_event_id": event.event_id}),
+                event=event,
+                mirror=MirrorOutcome(ok=True),
+            )
+
+        def append(self, event: AuditEvent) -> MirrorOutcome:
+            if outcome == "audit_failed":
+                raise RuntimeError("secret audit failure")
+            events.append(event)
+            return MirrorOutcome(ok=True)
 
     class Targets:
-        def __init__(self, *, dsn: str) -> None:
-            assert "reader" in dsn
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def __init__(self, *, binding: object) -> None:
+            assert "reader" in binding.engine.dsn  # type: ignore[attr-defined]
 
         def resolve(self, **_: object) -> TargetSet:
             if outcome == "blocked":
                 raise ValueError("secret target failure")
             return TargetSet(count=5, fingerprint="targets:cli")
 
-    monkeypatch.setattr(cli, "append_event", persist, raising=False)
+    monkeypatch.setattr(cli, "audit_trail_for_settings", lambda _settings: _Trail())
     monkeypatch.setattr(cli, "PostgresTargetSetResolver", Targets, raising=False)
-    assert main(["shadow"]) == (2 if outcome in {"audit_failed", "incomplete"} else 1)
+    expected_exit = 2 if outcome in {"report_audit_failed", "audit_failed", "incomplete"} else 1
+    assert main(["shadow"]) == expected_exit
+    assert read_engine.disposed is True
     output = capsys.readouterr().out
     assert "secret" not in output
     assert "sample_failures" not in output
+    if outcome == "report_audit_failed":
+        assert events == []
+        assert "do not review a remediation plan" in output
+        return
     if outcome in {"audit_failed", "incomplete"}:
-        assert not events
+        assert [event.kind for event in events] == ["quality_report"]
         assert "do not review a remediation plan" in output
         return
     assert [event.kind for event in events] == [
+        "quality_report",
         "candidate_proposal",
         "plan_blocked" if outcome == "blocked" else "plan_compiled",
         "evaluation",
         "approval_review",
     ]
-    assert events[0].predecessor_ids == ["existing-root"]
+    assert events[1].predecessor_ids == [events[0].event_id]
     review = json.loads(output[output.index("{") :])
     assert review["approval_review"] == events[-1].review_payload
     assert review["review_event_id"] == events[-1].event_id
-    assert review["plan"]["candidate_fingerprint"] == events[0].candidate_fingerprint
+    assert review["plan"]["candidate_fingerprint"] == events[1].candidate_fingerprint
+
+
+@pytest.mark.parametrize("command", ["suite", "demo"])
+def test_db_backed_cli_commands_record_incomplete_report_audit_root(
+    command: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from airflow_dq_agent import cli
+    from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
+
+    raw = _error_report()
+    report = raw.model_copy(update={"fingerprint": report_payload_fingerprint(raw)})
+    monkeypatch.setenv("LLM_MODE", "stub")
+    monkeypatch.setenv("TRACE_POSTGRES", "false")
+    monkeypatch.setenv("TRACES_DIR", str(tmp_path))
+    monkeypatch.setattr(cli, "_report", lambda no_db: report if not no_db else green_report())
+
+    assert main([command]) == 2
+
+    lines = (tmp_path / "agent-traces.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    recorded = json.loads(lines[0])
+    assert recorded["kind"] == "quality_report"
+    assert recorded["quality_run_id"] == report.run_id

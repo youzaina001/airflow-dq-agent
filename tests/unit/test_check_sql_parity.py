@@ -299,6 +299,8 @@ def test_uniqueness_suite_failed_pks_are_not_the_remediation_target_set() -> Non
     scoped = report.model_copy(update={"checks": [failed]})
 
     class ExtraDuplicateTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             return TargetSet(count=1, fingerprint="targets:dedupe-extra-1")
 

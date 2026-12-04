@@ -10,22 +10,32 @@ from airflow_dq_agent.traces.repository import (
     PostgresAuditRepository,
 )
 from airflow_dq_agent.traces.writer import (
+    AtomicAuditSink,
+    AuditConflictError,
     AuditSink,
+    AuditTrail,
+    MirrorOutcome,
     PostgresAuditSink,
+    RecordedReport,
     append_event,
+    audit_trail_for_settings,
     record_quality_report,
-    trace_agent_run,
 )
 
 __all__ = [
+    "AtomicAuditSink",
+    "AuditConflictError",
     "AuditSink",
+    "AuditTrail",
     "InMemoryAuditRepository",
+    "MirrorOutcome",
     "PostgresAuditRepository",
     "PostgresAuditSink",
+    "RecordedReport",
     "append_event",
+    "audit_trail_for_settings",
     "candidate_proposal_event",
     "quality_report_event",
     "record_quality_report",
     "review_event",
-    "trace_agent_run",
 ]

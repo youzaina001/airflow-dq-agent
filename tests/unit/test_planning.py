@@ -22,6 +22,8 @@ from airflow_dq_agent.quality.registry import get_check_spec
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=5, fingerprint="targets:orders-null-v1")
 
@@ -71,6 +73,8 @@ def test_compiler_blocks_catalogued_but_unreviewed_null_fill_without_target_look
     one_failure_report = report.model_copy(update={"checks": [failed]})
 
     class NoTargetLookup:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
         def resolve(self, **_: object) -> TargetSet:
             raise AssertionError("unreviewed actions must not resolve a target set")
 

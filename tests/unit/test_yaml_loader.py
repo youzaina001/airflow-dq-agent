@@ -211,6 +211,8 @@ def test_failed_load_preserves_registries_and_allows_corrected_retry(
 
 
 class _TargetSets:
+    warehouse_environment_id = "localhost:5433/warehouse"
+
     def resolve(self, **_: object) -> TargetSet:
         return TargetSet(count=1, fingerprint="targets:ext-invoice-yaml-v1")
 

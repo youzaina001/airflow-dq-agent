@@ -641,17 +641,35 @@ def test_dag_preparation_preserves_lineage_privacy_and_approval_gate(
             raise RuntimeError("audit unavailable")
         events.append(event)
 
+    class _FakeEngine:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+
+        def dispose(self) -> None:
+            return None
+
+    class _Trail:
+        def append(self, event: AuditEvent) -> object:
+            persist(event)
+            return object()
+
     class Targets:
-        def __init__(self, *, engine: object) -> None:
-            assert engine == module.settings.read_dsn or engine == module.settings.warehouse_dsn
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def __init__(self, *, binding: object) -> None:
+            engine = binding.engine  # type: ignore[attr-defined]
+            assert (
+                engine.dsn == module.settings.read_dsn
+                or engine.dsn == module.settings.warehouse_dsn
+            )
 
         def resolve(self, **_: object) -> TargetSet:
             if outcome == "blocked":
                 raise ValueError("secret-row")
             return TargetSet(count=5, fingerprint="targets:dag")
 
-    monkeypatch.setattr(module, "append_event", persist)
-    monkeypatch.setattr(module, "make_engine", lambda dsn: dsn)
+    monkeypatch.setattr(module, "audit_trail_for_settings", lambda _settings: _Trail())
+    monkeypatch.setattr(module, "make_engine", _FakeEngine)
     monkeypatch.setattr(module, "PostgresTargetSetResolver", Targets)
     report_payload = sample_free_report(report)
     proposal = tasks["propose_task"](report_payload)

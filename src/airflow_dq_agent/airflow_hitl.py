@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any, NoReturn
 
+from airflow_dq_agent.config import get_settings
 from airflow_dq_agent.contracts.models import AuditEvent, DecisionBinding
 from airflow_dq_agent.hitl import audit_then_complete_approval
-from airflow_dq_agent.traces import append_event
+from airflow_dq_agent.traces import audit_trail_for_settings
 
 if TYPE_CHECKING:
 
@@ -124,11 +125,9 @@ class AuditedApprovalOperator(_ProviderApprovalOperator):
     def execute_complete(self, context: dict[str, Any], event: dict[str, Any]) -> Any:
         # This must precede ``super``: it can skip direct downstream tasks for Reject.
         def persist(audit_event: AuditEvent) -> None:
-            append_event(
-                audit_event,
-                dsn=self.audit_dsn,
-                mirror_postgres=True,
-            )
+            audit_trail_for_settings(
+                get_settings(), audit_dsn=self.audit_dsn, require_postgres=True
+            ).append(audit_event)
 
         decision = audit_then_complete_approval(
             event,

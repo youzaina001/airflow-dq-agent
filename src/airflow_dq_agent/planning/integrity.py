@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy.engine import make_url
-
 from airflow_dq_agent import check_policy
 from airflow_dq_agent.contracts.fingerprints import (
     canonical_fingerprint,
@@ -22,17 +20,9 @@ from airflow_dq_agent.contracts.models import (
     QualitySuiteReport,
     RemediationPlan,
 )
+from airflow_dq_agent.warehouse.db import warehouse_environment_id as warehouse_environment_id
 
 PlanItem = ExecutablePlanItem | NonExecutablePlanItem
-
-
-def warehouse_environment_id(dsn: str) -> str:
-    """Stable non-secret warehouse identity: host:port/database."""
-    url = make_url(dsn)
-    host = url.host or ""
-    port = "" if url.port is None else str(url.port)
-    database = url.database or ""
-    return f"{host}:{port}/{database}"
 
 
 def plan_payload_fingerprint(
