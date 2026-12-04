@@ -339,7 +339,7 @@ def materialize(faults: frozenset[str] | set[str]) -> Case:
 # Running one case through one public entry point
 
 
-def _drift_check_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+def drift_check_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     check_id = NULLS[0]
     drifted = CHECK_SPECS[check_id].model_copy(update={"description": "drifted"})
     monkeypatch.setitem(CHECK_SPECS, check_id, drifted)
@@ -348,7 +348,7 @@ def _drift_check_policy(monkeypatch: pytest.MonkeyPatch) -> None:
 def observe(mode: Mode, case: Case, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
     """What the entry point did: the exception type and text, or that it got past the checks."""
     if case.drift:
-        _drift_check_policy(monkeypatch)
+        drift_check_policy(monkeypatch)
     try:
         if mode == "admission":
             create_apply_admission(
