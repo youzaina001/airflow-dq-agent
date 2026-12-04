@@ -1,6 +1,7 @@
 import pytest
 
 from airflow_dq_agent.action_definitions import get_governed_action
+from airflow_dq_agent.config import DEFAULT_MAX_TARGET_ROWS
 from airflow_dq_agent.contracts import (
     CandidateAction,
     CheckResult,
@@ -122,8 +123,9 @@ def test_governed_action_renders_an_executable_compiled_item() -> None:
 
     assert (
         rendered.target_sql
-        == 'SELECT t."order_id" FROM "warehouse"."fact_orders" t WHERE t."total_amount" IS NULL ORDER BY t."order_id"'
+        == 'SELECT t."order_id" FROM "warehouse"."fact_orders" t WHERE t."total_amount" IS NULL ORDER BY t."order_id" LIMIT :row_limit'
     )
+    assert rendered.target_params == {"row_limit": DEFAULT_MAX_TARGET_ROWS + 1}
     assert "FOR UPDATE" not in rendered.target_sql
     assert rendered.params["run_id"] == "test-run"
 

@@ -37,7 +37,10 @@ from airflow_dq_agent.planning.integrity import (
     verify_report_integrity,
 )
 from airflow_dq_agent.planning.policy_snapshot import verify_policy_snapshot
-from airflow_dq_agent.planning.targets import PostgresTargetSetResolver
+from airflow_dq_agent.planning.targets import (
+    PostgresTargetSetResolver,
+    TargetSetLimitExceededError,
+)
 from airflow_dq_agent.traces.lineage import apply_result_event
 from airflow_dq_agent.traces.writer import JsonlAuditSink, append_event
 from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
@@ -485,11 +488,16 @@ def apply_plan(
                     connection=connection,
                 )
             for item in executable:
-                actual_targets = (
-                    resolver.resolve_item(connection, item)
-                    if dry_run
-                    else resolver.lock_and_resolve(connection, item)
-                )
+                try:
+                    actual_targets = (
+                        resolver.resolve_item(connection, item)
+                        if dry_run
+                        else resolver.lock_and_resolve(connection, item)
+                    )
+                except TargetSetLimitExceededError as exc:
+                    raise PermissionError(
+                        "Refusing apply: controlled target set changed after plan compilation"
+                    ) from exc
                 if actual_targets != item.target_set:
                     raise PermissionError(
                         "Refusing apply: controlled target set changed after plan compilation"

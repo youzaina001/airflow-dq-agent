@@ -615,6 +615,7 @@ def test_dag_preparation_preserves_lineage_privacy_and_approval_gate(
     from airflow_dq_agent.quality import sample_free_report
 
     monkeypatch.setattr(sys.modules[__name__], "EXAMPLE_DAG", dag_path)
+    monkeypatch.setenv("MAX_TARGET_ROWS", "77")
     module, tasks, operator_kwargs, _ = _load_example_dag(monkeypatch)
     raw = seeded_failure_report()
     report = raw.model_copy(
@@ -656,12 +657,14 @@ def test_dag_preparation_preserves_lineage_privacy_and_approval_gate(
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"
 
-        def __init__(self, *, binding: object) -> None:
+        def __init__(self, *, binding: object, max_target_rows: int | None = None) -> None:
             engine = binding.engine  # type: ignore[attr-defined]
             assert (
                 engine.dsn == module.settings.read_dsn
                 or engine.dsn == module.settings.warehouse_dsn
             )
+            assert isinstance(max_target_rows, int) and not isinstance(max_target_rows, bool)
+            assert max_target_rows == 77
 
         def resolve(self, **_: object) -> TargetSet:
             if outcome == "blocked":

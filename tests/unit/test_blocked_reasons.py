@@ -21,6 +21,7 @@ UNKNOWN_CHECK_REASON = "unknown check is not in the quality catalog"
 INVALID_EVIDENCE_REASON = "candidate evidence is invalid for this quality report"
 UNSUPPORTED_ACTION_REASON = "requested action is unsupported by the check policy"
 TARGET_RESOLUTION_REASON = "remediation target set could not be resolved"
+TARGET_LIMIT_EXCEEDED_REASON = "remediation target set exceeded configured row safety cap"
 GENERIC_UNAVAILABLE_REASON = "candidate action is unavailable under the controlled policy"
 OMITTED_COVERAGE_REASON = "candidate proposal omitted failed-check coverage"
 
@@ -185,3 +186,25 @@ def test_sample_free_blocked_lineage_ignores_9001_inside_hex_identifiers(
     plan = compile_remediation_plan(one_failure_report, candidate, target_sets=_NoTargetLookup())
 
     _assert_sample_free_blocked_lineage(plan, UNSUPPORTED_ACTION_REASON)
+
+
+def test_compiler_blocks_when_target_set_exceeds_safety_cap() -> None:
+    from airflow_dq_agent.planning.targets import TargetSetLimitExceededError
+
+    one_failure_report, failed = _one_failure_report()
+    candidate = _candidate("quarantine_nulls", failed.check_id, failed.contract_id)
+
+    class OversizedTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            raise TargetSetLimitExceededError(
+                "target set for fact_orders exceeded safety cap of 10"
+            )
+
+    plan = compile_remediation_plan(one_failure_report, candidate, target_sets=OversizedTargets())
+
+    assert plan.items[0].kind == "non_executable"
+    assert plan.blocked_reasons == [TARGET_LIMIT_EXCEEDED_REASON]
+    assert TARGET_RESOLUTION_REASON not in plan.blocked_reasons
+    _assert_sample_free_blocked_lineage(plan, TARGET_LIMIT_EXCEEDED_REASON)

@@ -1341,3 +1341,58 @@ def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
     assert len(events) == 1
     assert events[0]["kind"] == "apply_failed"
     assert events[0]["predecessor_ids"] == ["eval-event-1"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dry_run: bool
+) -> None:
+    from airflow_dq_agent.planning.targets import TargetSetLimitExceededError
+
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    lineage: list[object] = []
+
+    class _ExceededTargetResolver:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def resolve_item(self, _: object, __: object) -> TargetSet:
+            raise TargetSetLimitExceededError("target set for fact_orders exceeded safety cap")
+
+        def lock_and_resolve(self, _: object, __: object) -> TargetSet:
+            raise TargetSetLimitExceededError("target set for fact_orders exceeded safety cap")
+
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _ExceededTargetResolver
+    )
+    monkeypatch.setattr(
+        "airflow_dq_agent.apply.executor.append_event",
+        lambda event, **_: lineage.append(event),
+    )
+    monkeypatch.setenv("TRACES_DIR", str(tmp_path))
+
+    with pytest.raises(
+        PermissionError,
+        match="Refusing apply: controlled target set changed after plan compilation",
+    ):
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            dry_run=dry_run,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            run_id=f"unit-limit-exceeded-{'dry' if dry_run else 'apply'}",
+            audit_sink=_NoopAuditSink(),
+        )
+
+    assert engine.transaction.rolled_back
+    assert not engine.transaction.committed
+    assert not any(
+        sql.lstrip().startswith(("INSERT", "UPDATE"))
+        for sql, _ in engine.transaction.connection.calls
+    )
+    assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]

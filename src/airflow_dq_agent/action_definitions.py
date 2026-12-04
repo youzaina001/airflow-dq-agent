@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from airflow_dq_agent.config import DEFAULT_MAX_TARGET_ROWS
 from airflow_dq_agent.contracts.models import (
     DestructiveRank,
     Dimension,
@@ -44,6 +45,12 @@ ReferencedTables = Callable[[CheckSpec, TableContract], tuple[str, ...]]
 
 def _no_referenced_tables(_: CheckSpec, __: TableContract) -> tuple[str, ...]:
     return ()
+
+
+def _require_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
 
 
 @dataclass(frozen=True)
@@ -87,11 +94,28 @@ class GovernedAction:
             return errors
         return self._validate(get_table_contract(table), params)
 
-    def render(self, *, table: str, params: dict[str, Any], run_id: str) -> RenderedStep:
+    def render(
+        self,
+        *,
+        table: str,
+        params: dict[str, Any],
+        run_id: str,
+        target_row_limit: int | None = None,
+    ) -> RenderedStep:
+        resolved_limit = (
+            DEFAULT_MAX_TARGET_ROWS + 1
+            if target_row_limit is None
+            else _require_positive_int("target_row_limit", target_row_limit)
+        )
         errors = self.validate_params(table, params)
         if errors:
             raise ValueError(f"Unrenderable remediation step: {errors}")
-        return self._render(self.metadata, get_table_contract(table), params, run_id)
+        step = self._render(self.metadata, get_table_contract(table), params, run_id)
+        if step.target_sql is not None:
+            return step.model_copy(
+                update={"target_params": {**step.target_params, "row_limit": resolved_limit}}
+            )
+        return step
 
 
 def _require_column(spec: CheckSpec, message: str) -> str:
@@ -214,7 +238,10 @@ def _quarantine_queries(
         + pk
         + "), :reason, to_jsonb(t)\n"
         + f"FROM {table} t{join_clause}\nWHERE {where_clause}",
-        f"SELECT t.{pk} FROM {table} t{join_clause} WHERE {where_clause} ORDER BY t.{pk}",
+        (
+            f"SELECT t.{pk} FROM {table} t{join_clause} WHERE {where_clause} "
+            f"ORDER BY t.{pk} LIMIT :row_limit"
+        ),
     )
 
 
@@ -309,7 +336,9 @@ def _render_null_fill(
         table=contract.table,
         sql=f"UPDATE {table} SET {column} = :fill_value WHERE {column} IS NULL",
         params={"fill_value": fill_value},
-        target_sql=f"SELECT t.{pk} FROM {table} t WHERE t.{column} IS NULL ORDER BY t.{pk}",
+        target_sql=(
+            f"SELECT t.{pk} FROM {table} t WHERE t.{column} IS NULL ORDER BY t.{pk} LIMIT :row_limit"
+        ),
     )
 
 

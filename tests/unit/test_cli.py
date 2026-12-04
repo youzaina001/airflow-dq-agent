@@ -174,6 +174,7 @@ def test_shadow_records_report_root_and_persists_sample_free_review(
     assert report.audit_event_id is None
     monkeypatch.setenv("LLM_MODE", "stub")
     monkeypatch.setenv("READ_DSN", "postgresql+psycopg://reader:x@localhost/warehouse")
+    monkeypatch.setenv("MAX_TARGET_ROWS", "77")
 
     class _FakeEngine:
         def __init__(self, dsn: str) -> None:
@@ -209,8 +210,10 @@ def test_shadow_records_report_root_and_persists_sample_free_review(
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"
 
-        def __init__(self, *, binding: object) -> None:
+        def __init__(self, *, binding: object, max_target_rows: int | None = None) -> None:
             assert "reader" in binding.engine.dsn  # type: ignore[attr-defined]
+            assert isinstance(max_target_rows, int) and not isinstance(max_target_rows, bool)
+            assert max_target_rows == 77
 
         def resolve(self, **_: object) -> TargetSet:
             if outcome == "blocked":
