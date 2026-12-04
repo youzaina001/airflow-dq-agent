@@ -300,7 +300,6 @@ def test_apply_plan_refuses_mismatched_environment_before_connecting() -> None:
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             binding=WarehouseBinding(other),  # type: ignore[arg-type]
             now=NOW,
             run_id="unit-binding-mismatch",
@@ -321,7 +320,6 @@ def test_apply_plan_refuses_more_than_one_warehouse_source() -> None:
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             binding=binding,
             engine=make_engine(dsn),
             now=NOW,
@@ -332,7 +330,6 @@ def test_apply_plan_refuses_more_than_one_warehouse_source() -> None:
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             binding=binding,
             dsn=dsn,
             now=NOW,

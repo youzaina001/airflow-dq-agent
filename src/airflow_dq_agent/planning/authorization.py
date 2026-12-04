@@ -83,11 +83,6 @@ class _ApplyRequest(_Request):
     admission: ApplyAdmission
 
 
-@dataclass(frozen=True)
-class _DryRunRequest(_Request):
-    predecessor_event_id: str | None
-
-
 def _plan_is_not_flagged_blocked(request: _Request) -> None:
     if request.plan.blocked:
         raise PermissionError(f"Refusing {request.label}: remediation plan is blocked")
@@ -197,8 +192,8 @@ def _admission_names_a_predecessor_event(request: _ApplyRequest) -> None:
         raise ValueError("apply_plan requires a persisted predecessor audit event id")
 
 
-def _predecessor_event_is_recorded(request: _DryRunRequest) -> None:
-    predecessor = request.predecessor_event_id
+def _predecessor_event_is_recorded(request: _Request) -> None:
+    predecessor = request.evaluation.audit_event_id
     if not predecessor or not predecessor.strip():
         raise ValueError("apply_plan dry run requires a persisted predecessor audit event id")
 
@@ -231,7 +226,7 @@ _APPLY_CHECKS: tuple[Callable[[_ApplyRequest], None], ...] = (
     _params_derive_from_policy,
     _admission_names_a_predecessor_event,
 )
-_DRY_RUN_CHECKS: tuple[Callable[[_DryRunRequest], None], ...] = (
+_DRY_RUN_CHECKS: tuple[Callable[[_Request], None], ...] = (
     _plan_has_no_blocked_or_held_item,
     _evaluation_passed,
     _report_is_intact,
@@ -306,20 +301,13 @@ def authorize_dry_run(
     evaluation: EvalReport,
     *,
     report: QualitySuiteReport,
-    predecessor_event_id: str | None,
 ) -> None:
     """Refuse unless this evaluated plan may be previewed against the warehouse.
 
-    ``predecessor_event_id`` is the persisted audit event the dry run event will follow. It is
-    required; a missing or blank one is refused last.
+    The dry run event follows the evaluation's own persisted audit event, so an evaluation
+    without a recorded ``audit_event_id`` is refused last.
     """
     _run(
         _DRY_RUN_CHECKS,
-        _DryRunRequest(
-            label=_DRY_RUN,
-            plan=plan,
-            evaluation=evaluation,
-            report=report,
-            predecessor_event_id=predecessor_event_id,
-        ),
+        _Request(label=_DRY_RUN, plan=plan, evaluation=evaluation, report=report),
     )

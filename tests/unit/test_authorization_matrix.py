@@ -25,7 +25,7 @@ import pytest
 from sqlalchemy.exc import NoSuchModuleError
 from tests.settings_isolation import use_settings_without_dotenv
 
-from airflow_dq_agent.apply.executor import apply_plan
+from airflow_dq_agent.apply.executor import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import (
     ApplyAdmission,
@@ -365,18 +365,15 @@ def observe(mode: Mode, case: Case, monkeypatch: pytest.MonkeyPatch) -> tuple[st
                 case.evaluation,
                 case.admission,
                 report=case.report,
-                dry_run=False,
                 dsn=UNCONSTRUCTIBLE_DSN,
                 now=case.now,
             )
         else:
-            apply_plan(
+            dry_run_plan(
                 case.plan,
                 case.evaluation,
                 report=case.report,
-                dry_run=True,
                 dsn=UNCONSTRUCTIBLE_DSN,
-                now=case.now,
             )
     except NoSuchModuleError:
         return ("past the checks", "")

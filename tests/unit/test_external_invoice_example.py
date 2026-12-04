@@ -7,6 +7,7 @@ import inspect
 import sys
 import types
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,10 +15,18 @@ import polars as pl
 import pytest
 from tests.settings_isolation import use_settings_without_dotenv
 
+from airflow_dq_agent.apply import ApplyResult
 from airflow_dq_agent.contracts.models import (
+    ApplyAdmission,
+    CheckResult,
+    CheckStatus,
     Dimension,
+    EvalReport,
     ExecutablePlanItem,
+    HumanDecision,
     QualityEvidence,
+    QualitySuiteReport,
+    RemediationPlan,
     TargetSet,
 )
 from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
@@ -312,7 +321,6 @@ def test_example_dag_binds_restricted_read_audit_and_apply_dsns(
     assert "read_dsn" in suite_src
     assert "audit_dsn" in admit_src
     assert "apply_dsn" in apply_src
-    assert "dry_run=False" in apply_src
     assert operator_kwargs[0]["audit_dsn"] is not None
 
 
@@ -401,26 +409,10 @@ def test_example_dag_directed_edges_equal_expected_set_for_every_mode_pair(
     assert edges == _EXPECTED_DIRECTED_EDGES
 
 
-def test_example_apply_skips_before_mutation_when_apply_mode_is_off(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from airflow_dq_agent.contracts.models import (
-        ApplyAdmission,
-        CheckResult,
-        CheckStatus,
-        EvalReport,
-        ExecutablePlanItem,
-        HumanDecision,
-        QualityEvidence,
-        QualitySuiteReport,
-        RemediationPlan,
-    )
-
-    module, tasks, _operator_kwargs, _ = _load_example_dag(
-        monkeypatch, apply_mode="off", module_name="invoice_skip_off"
-    )
+def _invoice_apply_payloads() -> tuple[
+    QualitySuiteReport, dict[str, Any], ApplyAdmission, dict[str, Any]
+]:
+    """What the example DAG hands from one Airflow task to the next, before XCom JSON."""
     plan = RemediationPlan(
         quality_run_id="run-1",
         candidate_fingerprint="cand-1",
@@ -484,6 +476,16 @@ def test_example_apply_skips_before_mutation_when_apply_mode_is_off(
         note="Reviewed the whole plan.",
         audit_event_id="decision-event-1",
     ).model_dump(mode="json")
+    return report, evaluation_payload, admission, decision
+
+
+def test_example_apply_skips_before_mutation_when_apply_mode_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, tasks, _operator_kwargs, _ = _load_example_dag(
+        monkeypatch, apply_mode="off", module_name="invoice_skip_off"
+    )
+    report, evaluation_payload, admission, decision = _invoice_apply_payloads()
 
     def _forbid_apply(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("apply_plan must not run when APPLY_MODE=off")
@@ -499,6 +501,56 @@ def test_example_apply_skips_before_mutation_when_apply_mode_is_off(
             evaluation_payload,
             admission.model_dump(mode="json"),
         )
+
+
+class _ApplyEngineDouble:
+    """Stands in for the restricted apply engine: records its DSN and whether it was released."""
+
+    def __init__(self, dsn: str | None) -> None:
+        self.dsn = dsn
+        self.disposed = False
+
+    def dispose(self) -> None:
+        self.disposed = True
+
+
+def test_example_apply_task_mutates_through_apply_plan_with_the_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The example applies for real: the mutating entry point, the admission, the apply login."""
+    module, tasks, _operator_kwargs, _ = _load_example_dag(
+        monkeypatch, apply_mode="hitl", module_name="invoice_apply_hitl"
+    )
+    report, evaluation_payload, admission, _decision = _invoice_apply_payloads()
+    engines: list[_ApplyEngineDouble] = []
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def _make_engine(dsn: str | None = None) -> _ApplyEngineDouble:
+        engines.append(_ApplyEngineDouble(dsn))
+        return engines[-1]
+
+    def _spy_apply(*args: Any, **kwargs: Any) -> ApplyResult:
+        calls.append((args, kwargs))
+        return ApplyResult(run_id="invoice-apply-run", dry_run=False, plan_id=args[0].plan_id)
+
+    monkeypatch.setattr(module, "make_engine", _make_engine)
+    monkeypatch.setattr(module, "apply_plan", _spy_apply)
+
+    result = tasks["apply_after_admission_task"](
+        report.model_dump(mode="json"),
+        evaluation_payload,
+        admission.model_dump(mode="json"),
+    )
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[2] == admission
+    assert len(engines) == 1
+    assert engines[0].dsn == module.settings.apply_dsn
+    assert "dq_apply_login" in str(engines[0].dsn)
+    assert kwargs["binding"].engine is engines[0]
+    assert engines[0].disposed
+    assert result["run_id"] == "invoice-apply-run"
 
 
 def test_example_dag_skips_apply_on_reject_and_timeout(

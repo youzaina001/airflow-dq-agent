@@ -1,3 +1,4 @@
+import inspect
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,11 @@ from tests.settings_isolation import use_settings_without_dotenv
 
 import airflow_dq_agent.action_definitions as action_definitions
 from airflow_dq_agent.action_definitions import get_governed_action
-from airflow_dq_agent.apply.executor import _set_controlled_transaction_mode, apply_plan
+from airflow_dq_agent.apply.executor import (
+    _set_controlled_transaction_mode,
+    apply_plan,
+    dry_run_plan,
+)
 from airflow_dq_agent.contracts.fingerprints import (
     canonical_fingerprint,
     report_payload_fingerprint,
@@ -296,11 +301,10 @@ def test_dry_run_retains_applied_steps_on_the_result(
         evaluation = evaluation.model_copy(update={"audit_event_id": "eval-event-1"})
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
 
-    result = apply_plan(
+    result = dry_run_plan(
         plan,
         evaluation,
         report=scoped_report,
-        dry_run=True,
         engine=_RecordingEngine(),  # type: ignore[arg-type]
         run_id="unit-dry-run",
         resolver=_MatchingTargetResolver(),
@@ -388,7 +392,6 @@ def test_apply_uses_each_governed_action_mutation_capability(
         evaluation,
         admission,
         report=scoped_report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         resolver=_MatchingTargetResolver(),
@@ -419,7 +422,6 @@ def test_jsonl_fault_after_commit_keeps_terminal_apply_success(
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             run_id="unit-jsonl-fault",
@@ -472,7 +474,6 @@ def test_a_failing_supplementary_export_after_commit_keeps_apply_success(
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             run_id="unit-jsonl-export-fault",
@@ -510,7 +511,6 @@ def test_a_committed_apply_exports_to_the_default_jsonl_sink(
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=_CommitTrackingEngine(),  # type: ignore[arg-type]
         now=now,
         run_id="unit-default-sink",
@@ -534,7 +534,6 @@ def test_a_refused_apply_records_apply_failed_through_the_default_audit_trail(
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=_CommitTrackingEngine(),  # type: ignore[arg-type]
             now=now,
             run_id="unit-default-trail",
@@ -660,7 +659,6 @@ def test_retry_of_committed_admission_returns_the_original_result() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         run_id="unit-recovery-first",
@@ -676,7 +674,6 @@ def test_retry_of_committed_admission_returns_the_original_result() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         run_id="unit-recovery-second",
@@ -721,7 +718,6 @@ def test_unknown_committed_result_fails_closed_without_apply_failed() -> None:
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             run_id="unit-unknown-commit",
@@ -752,7 +748,6 @@ def test_recovery_refuses_a_tampered_committed_binding() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         run_id="unit-tamper-first",
@@ -772,7 +767,6 @@ def test_recovery_refuses_a_tampered_committed_binding() -> None:
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             run_id="unit-tamper-second",
@@ -797,7 +791,6 @@ def test_integrity_error_loser_recovers_the_committed_result() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=winner,  # type: ignore[arg-type]
         now=now,
         run_id="unit-race-winner",
@@ -815,7 +808,6 @@ def test_integrity_error_loser_recovers_the_committed_result() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=loser,  # type: ignore[arg-type]
         now=now,
         run_id="unit-race-loser",
@@ -852,7 +844,6 @@ def test_serialization_failure_loser_recovers_when_a_result_exists() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=winner,  # type: ignore[arg-type]
         now=now,
         run_id="unit-serialization-winner",
@@ -870,7 +861,6 @@ def test_serialization_failure_loser_recovers_when_a_result_exists() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=loser,  # type: ignore[arg-type]
         now=now,
         run_id="unit-serialization-loser",
@@ -905,7 +895,6 @@ def test_serialization_failure_without_committed_result_reports_unknown() -> Non
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             run_id="unit-serialization-unknown",
@@ -936,7 +925,6 @@ def test_expired_admission_with_committed_result_returns_it_read_only() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         run_id="unit-expiry-first",
@@ -952,7 +940,6 @@ def test_expired_admission_with_committed_result_returns_it_read_only() -> None:
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=expired,
         run_id="unit-expiry-second",
@@ -1000,7 +987,6 @@ def test_expiry_after_target_resolution_refuses_without_writing() -> None:
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             clock=clock,
@@ -1051,7 +1037,6 @@ def test_expiry_while_the_deadline_is_armed_stops_before_the_next_statement() ->
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             clock=clock,
@@ -1084,7 +1069,6 @@ def test_an_expired_admission_without_a_committed_result_is_refused_with_the_typ
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=admission.expires_at + timedelta(seconds=1),
             run_id="unit-expired-at-entry",
@@ -1118,7 +1102,6 @@ def test_a_refusal_that_only_mentions_expiry_is_not_an_expired_admission() -> No
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             run_id="unit-lookalike-expiry",
@@ -1152,7 +1135,6 @@ def test_committed_admission_expired_during_resolution_returns_original_result()
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         run_id="unit-expiry-committed-first",
@@ -1168,7 +1150,6 @@ def test_committed_admission_expired_during_resolution_returns_original_result()
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=now,
         clock=clock,
@@ -1210,7 +1191,6 @@ def test_pre_commit_apply_failure_still_emits_apply_failed(
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=now,
             audit_sink=_NoopAuditSink(),
@@ -1353,11 +1333,10 @@ def test_dry_run_refuses_missing_evaluation_audit_event_id_before_connecting() -
     for bad_audit_id in (None, "", "   "):
         missing = evaluation.model_copy(update={"audit_event_id": bad_audit_id})
         with pytest.raises(ValueError, match="persisted predecessor audit event id"):
-            apply_plan(
+            dry_run_plan(
                 plan,
                 missing,
                 report=scoped_report,
-                dry_run=True,
                 engine=tracker,  # type: ignore[arg-type]
                 run_id="unit-dry-run-missing-audit-id",
             )
@@ -1401,11 +1380,10 @@ def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
 
     with pytest.raises(PermissionError, match="controlled target set changed"):
-        apply_plan(
+        dry_run_plan(
             plan,
             evaluation,
             report=scoped_report,
-            dry_run=True,
             engine=_RecordingEngine(),  # type: ignore[arg-type]
             run_id="unit-dry-run-drift",
             resolver=_DriftedTargetResolver(),
@@ -1420,9 +1398,9 @@ def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
     assert events[0]["predecessor_ids"] == ["eval-event-1"]
 
 
-@pytest.mark.parametrize("dry_run", [True, False])
-def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dry_run: bool
+@pytest.mark.parametrize("entry_point", ["dry_run_plan", "apply_plan"])
+def test_target_set_limit_exceeded_becomes_a_drift_permission_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry_point: str
 ) -> None:
     from airflow_dq_agent.planning.targets import TargetSetLimitExceededError
 
@@ -1444,19 +1422,29 @@ def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error
         PermissionError,
         match="Refusing apply: controlled target set changed after plan compilation",
     ):
-        apply_plan(
-            plan,
-            evaluation,
-            admission,
-            report=report,
-            dry_run=dry_run,
-            engine=engine,  # type: ignore[arg-type]
-            now=now,
-            run_id=f"unit-limit-exceeded-{'dry' if dry_run else 'apply'}",
-            audit_sink=_NoopAuditSink(),
-            resolver=_ExceededTargetResolver(),
-            audit_trail=_RecordingTrail(lineage),
-        )
+        if entry_point == "dry_run_plan":
+            dry_run_plan(
+                plan,
+                evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+                report=report,
+                engine=engine,  # type: ignore[arg-type]
+                run_id="unit-limit-exceeded-dry",
+                resolver=_ExceededTargetResolver(),
+                audit_trail=_RecordingTrail(lineage),
+            )
+        else:
+            apply_plan(
+                plan,
+                evaluation,
+                admission,
+                report=report,
+                engine=engine,  # type: ignore[arg-type]
+                now=now,
+                run_id="unit-limit-exceeded-apply",
+                audit_sink=_NoopAuditSink(),
+                resolver=_ExceededTargetResolver(),
+                audit_trail=_RecordingTrail(lineage),
+            )
 
     assert engine.transaction.rolled_back
     assert not engine.transaction.committed
@@ -1465,3 +1453,56 @@ def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error
         for sql, _ in engine.transaction.connection.calls
     )
     assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
+
+
+def test_dry_run_and_apply_are_two_entry_points_with_no_dry_run_switch() -> None:
+    apply_parameters = inspect.signature(apply_plan).parameters
+    dry_run_parameters = inspect.signature(dry_run_plan).parameters
+
+    assert "dry_run" not in apply_parameters
+    assert "dry_run" not in dry_run_parameters
+    assert apply_parameters["admission"].default is inspect.Parameter.empty
+    # Nothing that only a mutation needs can be passed to a dry run.
+    assert {"admission", "now", "clock", "audit_sink"}.isdisjoint(dry_run_parameters)
+
+
+def test_a_failing_dry_run_append_is_not_reported_as_a_second_failure() -> None:
+    """The dry run event is appended after the read only transaction committed.
+
+    Its own failure must surface as it is. Reporting it as an `apply_failed` event would be a
+    second append to the trail that just refused the first.
+    """
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, _admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    trail = _JsonlFaultAfterCommit(engine.transaction)
+
+    with pytest.raises(OSError, match="jsonl export fault"):
+        dry_run_plan(
+            plan,
+            evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            run_id="unit-dry-run-append-fault",
+            resolver=_MatchingTargetResolver(),
+            audit_trail=trail,
+        )
+
+    assert engine.transaction.committed
+    assert trail.append_after_commit
+    assert [getattr(event, "kind", None) for event in trail.events] == ["dry_run"]
+
+
+def test_dry_run_refuses_more_than_one_warehouse_source_before_connecting() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, _admission, report = _approved_quarantine_plan(now)
+    dsn = "postgresql+psycopg://dq:dq@localhost:5433/warehouse"
+
+    with pytest.raises(ValueError, match="dry_run_plan accepts one of binding, engine, or dsn"):
+        dry_run_plan(
+            plan,
+            evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+            report=report,
+            engine=_RecordingEngine(dsn),  # type: ignore[arg-type]
+            dsn=dsn,
+        )

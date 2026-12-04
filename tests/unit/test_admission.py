@@ -469,12 +469,13 @@ def test_audited_approval_of_the_shown_review_receives_time_bounded_apply_admiss
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             now=admission.expires_at + timedelta(seconds=1),
         )
 
-    with pytest.raises(PermissionError, match="requires an apply admission"):
-        apply_plan(plan, evaluation, report=report, dry_run=False)
+    # Mutation without an admission is not a runtime refusal any more: the
+    # admission is a required argument, so the call cannot be written.
+    with pytest.raises(TypeError, match="admission"):
+        apply_plan(plan, evaluation, report=report)  # type: ignore[call-arg]
 
 
 def test_approval_with_rewritten_decided_at_cannot_extend_admission_ttl() -> None:
@@ -603,7 +604,7 @@ def test_policy_drift_blocks_mutation_before_a_database_connection(
     monkeypatch.setitem(CHECK_SPECS, check_id, spec.model_copy(update={"description": "drift"}))
 
     with pytest.raises(PermissionError, match="policy snapshot drifted"):
-        apply_plan(plan, evaluation, admission, report=report, dry_run=False)
+        apply_plan(plan, evaluation, admission, report=report)
 
 
 def test_audited_reject_rewritten_to_approve_cannot_create_apply_admission() -> None:

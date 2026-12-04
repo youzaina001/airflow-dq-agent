@@ -201,7 +201,6 @@ def test_source_lock_held_past_admission_lifetime_does_not_mutate(
             evaluation,  # type: ignore[arg-type]
             admission,  # type: ignore[arg-type]
             report=report,  # type: ignore[arg-type]
-            dry_run=False,
             dsn=credentials.apply_dsn,
             run_id=run_id,
             clock=clock,
@@ -268,7 +267,6 @@ def test_expired_retry_of_committed_admission_returns_original_result(
         evaluation,  # type: ignore[arg-type]
         admission,  # type: ignore[arg-type]
         report=report,  # type: ignore[arg-type]
-        dry_run=False,
         dsn=credentials.apply_dsn,
         run_id="expiry-committed-first",
     )
@@ -289,7 +287,6 @@ def test_expired_retry_of_committed_admission_returns_original_result(
         evaluation,  # type: ignore[arg-type]
         admission,  # type: ignore[arg-type]
         report=report,  # type: ignore[arg-type]
-        dry_run=False,
         dsn=credentials.apply_dsn,
         run_id="expiry-committed-second",
         now=admission.expires_at + timedelta(seconds=1),  # type: ignore[union-attr]

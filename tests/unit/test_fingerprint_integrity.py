@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from sqlalchemy.engine import make_url
 from tests.settings_isolation import use_settings_without_dotenv
 
-from airflow_dq_agent.apply.executor import apply_plan
+from airflow_dq_agent.apply.executor import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.fingerprints import (
     canonical_fingerprint,
     canonical_json,
@@ -303,7 +303,6 @@ def test_admission_and_apply_refuse_column_and_target_set_tamper(
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=NOW,
             run_id="unit-tamper",
@@ -345,13 +344,11 @@ def test_admission_and_apply_refuse_report_payload_tamper_in_consistent_plan_for
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="quality report fingerprint") as applied:
-        apply_plan(
+        dry_run_plan(
             forged_plan,
             forged_evaluation,
             report=forged_report,
-            dry_run=True,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
             resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
@@ -411,13 +408,11 @@ def test_admission_and_apply_refuse_rehashed_plan_retargeting_catalogued_check(
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="quality") as applied:
-        apply_plan(
+        dry_run_plan(
             retargeted,
             evaluation,
             report=origin_report,
-            dry_run=True,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
             run_id="unit-rehash-retarget",
             resolver=_ParamsDerivedTargetResolver(),
         )
@@ -474,13 +469,11 @@ def test_apply_refuses_params_not_derived_from_check_policy_even_after_rehash(
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="Check Policy") as applied:
-        apply_plan(
+        dry_run_plan(
             tampered,
             evaluation,
             report=report,
-            dry_run=True,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
             resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
@@ -609,7 +602,6 @@ def test_apply_refuses_plan_and_evaluation_tampers(
             tampered_evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=NOW,
             resolver=_ParamsDerivedTargetResolver(),
@@ -640,7 +632,6 @@ def test_apply_refuses_decision_link_and_expiry_tampers(
                 evaluation,
                 tampered,
                 report=report,
-                dry_run=False,
                 engine=engine,  # type: ignore[arg-type]
                 now=NOW,
                 resolver=_ParamsDerivedTargetResolver(),
@@ -668,7 +659,6 @@ def test_apply_refuses_rewritten_admission_id(
             evaluation,
             tampered,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=NOW,
             run_id="unit-forged-admission-id",
@@ -710,7 +700,6 @@ def test_admission_and_apply_refuse_rewritten_evaluation_id(
             tampered,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=NOW,
             run_id="unit-forged-evaluation-id",
@@ -750,7 +739,6 @@ def test_admission_and_apply_refuse_rewritten_plan_id(
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=NOW,
             run_id="unit-forged-plan-id",
@@ -1020,7 +1008,6 @@ def test_apply_refuses_mutation_when_apply_connection_is_a_different_warehouse_e
             evaluation,
             admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
             now=NOW,
             run_id="unit-warehouse-mismatch",
@@ -1059,7 +1046,6 @@ def test_compile_binds_warehouse_identity_from_target_resolver_when_unspecified(
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=NOW,
         run_id="unit-warehouse-resolver-bind",
@@ -1112,7 +1098,6 @@ def test_apply_accepts_same_warehouse_environment_with_a_different_connection_ro
         evaluation,
         admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
         now=NOW,
         run_id="unit-warehouse-role",

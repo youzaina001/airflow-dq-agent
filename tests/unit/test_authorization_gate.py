@@ -135,33 +135,24 @@ def test_apply_needs_only_the_payload() -> None:
     assert authorize_apply(case.plan, case.evaluation, case.admission, report=case.report) is None
 
 
-def test_dry_run_needs_only_the_payload_and_a_predecessor_event_id() -> None:
+def test_dry_run_needs_only_the_payload() -> None:
     case = honest_case()
 
-    assert (
-        authorize_dry_run(
-            case.plan,
-            case.evaluation,
-            report=case.report,
-            predecessor_event_id="evaluation-event-1",
-        )
-        is None
-    )
+    assert authorize_dry_run(case.plan, case.evaluation, report=case.report) is None
 
 
 @pytest.mark.parametrize("predecessor", [None, "", "   "])
 def test_dry_run_refuses_a_missing_predecessor_last(predecessor: str | None) -> None:
+    """The predecessor is the evaluation's own audit event, so it is part of the payload."""
     case = honest_case()
+    unrecorded = case.evaluation.model_copy(update={"audit_event_id": predecessor})
     with pytest.raises(ValueError, match="dry run requires a persisted predecessor"):
-        authorize_dry_run(
-            case.plan, case.evaluation, report=case.report, predecessor_event_id=predecessor
-        )
+        authorize_dry_run(case.plan, unrecorded, report=case.report)
 
     broken = materialize({"report"})
+    broken_unrecorded = broken.evaluation.model_copy(update={"audit_event_id": predecessor})
     with pytest.raises(PermissionError, match="Refusing dry run: quality report"):
-        authorize_dry_run(
-            broken.plan, broken.evaluation, report=broken.report, predecessor_event_id=predecessor
-        )
+        authorize_dry_run(broken.plan, broken_unrecorded, report=broken.report)
 
 
 def test_the_gate_module_itself_imports_no_database_layer() -> None:

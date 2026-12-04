@@ -199,7 +199,6 @@ def dq_external_invoice() -> None:
                 evaluation,
                 admission,
                 report=report,
-                dry_run=False,
                 binding=WarehouseBinding(apply_engine),
             )
         finally:
