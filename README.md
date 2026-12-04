@@ -283,6 +283,49 @@ logins in one step. See [`site/index.html`](site/index.html) and
 [`site/walkthrough.html`](site/walkthrough.html) for the step-by-step local
 walkthrough.
 
+## Local PostgreSQL scale benchmark
+
+From the repository root, use Linux, Python 3.12 or later with the project
+installed, and a disposable local PostgreSQL database. Set `DQ_BENCHMARK_DSN`
+in the environment to a `postgresql+psycopg` URL with a loopback or Unix socket
+host. The database user needs permission to create and drop its own schema and
+tables. The script requires the `warehouse` schema name to be available. It
+creates its fixture there and removes the fixture after each size.
+
+```bash
+# Cheap sanity run
+PYTHONPATH=src .venv/bin/python scripts/benchmark_postgres_scale.py --rows 1000
+
+# Full benchmark
+PYTHONPATH=src .venv/bin/python scripts/benchmark_postgres_scale.py --rows 100000 1000000
+```
+
+The fixture uses PostgreSQL `generate_series` to load `fact_orders`. Every order
+has a null `total_amount`, so the completeness check should fail all rows and
+the governed `quarantine_nulls` resolver should fingerprint that same number of
+targets. The other demo tables contain one row each. Fixture creation, indexing,
+and cleanup happen outside the measurements.
+
+Each timed operation runs in a fresh Python process. The `elapsed_seconds` field
+covers the public quality suite call, including its local JSONL audit write, or
+the resolver call, including database fetch and fingerprint computation. The
+temporary audit directory is removed at exit. The `peak_rss_mib` field measures
+the worker's peak RSS since exec, including imports. It reads Linux's `VmHWM`
+field from `/proc/self/status` so each value comes from that worker's own
+address space. PostgreSQL server memory is outside this measurement. Compare
+counts and target fingerprints across runs of the same size. The quality report
+fingerprint includes a unique run ID and changes between runs. For agent
+verification, set `TMPDIR` to an already registered scratch directory.
+
+The one million target run passes an explicit resolver cap for the measurement
+and separately verifies that the default 100,000 row cap (enforced via
+renderer-owned `LIMIT :row_limit` at `cap + 1`) refuses the same request. The
+controlled lock probe runs on the first size. One session holds
+`ACCESS EXCLUSIVE` on `fact_orders` while an independent resolver session waits
+with a 250 ms lock timeout. The script records the elapsed time to the timeout
+and checks that the same read returns the matching count and digest after
+release.
+
 ## AI code review
 
 Local review runs through OpenCodeReview (`ocr`) with OpenRouter
