@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 from tests.settings_isolation import isolated_settings
 
+from airflow_dq_agent import hitl
 from airflow_dq_agent.action_definitions import get_governed_action
 from airflow_dq_agent.contracts import (
     ApprovalReview,
@@ -127,7 +128,7 @@ def test_structured_response_refuses_a_responder_matched_only_by_name(
     approver_ids: set[str],
 ) -> None:
     # Display names are editable and not unique, so only the user id may match.
-    with pytest.raises(PermissionError, match="not an allow-listed Airflow user"):
+    with pytest.raises(PermissionError, match="Refusing Human Decision: actor is not allow-listed"):
         parse_approval_output(
             {
                 "chosen_options": ["Approve"],
@@ -136,6 +137,70 @@ def test_structured_response_refuses_a_responder_matched_only_by_name(
                 "timedout": False,
             },
             approver_ids=approver_ids,
+        )
+
+
+@pytest.mark.parametrize(
+    "responded_by_user",
+    [None, {}, {"name": "Airflow Admin"}, {"id": None}],
+    ids=["none", "empty-dict", "name-only", "id-none"],
+)
+def test_structured_response_refuses_missing_actor_id(responded_by_user: object) -> None:
+    with pytest.raises(PermissionError, match="Refusing Human Decision: actor is not allow-listed"):
+        parse_approval_output(
+            {
+                "chosen_options": ["Approve"],
+                "params_input": {"approval_note": "Looks right."},
+                "responded_by_user": responded_by_user,
+                "timedout": False,
+            },
+            approver_ids=_APPROVER_IDS,
+        )
+
+
+@pytest.mark.parametrize(
+    "params_input",
+    [
+        None,
+        {},
+        {"approval_note": ""},
+        {"approval_note": "   "},
+        {"approval_note": {"value": "   "}},
+    ],
+    ids=["none", "missing-key", "empty", "whitespace", "nested-whitespace"],
+)
+def test_structured_approval_refuses_empty_or_missing_note(params_input: object) -> None:
+    with pytest.raises(
+        PermissionError, match="Refusing Human Decision: approval requires a non-empty note"
+    ):
+        parse_approval_output(
+            {
+                "chosen_options": ["Approve"],
+                "params_input": params_input,
+                "responded_by_user": {"id": "approver-1"},
+                "timedout": False,
+            },
+            approver_ids=_APPROVER_IDS,
+        )
+
+
+@pytest.mark.parametrize(
+    "chosen_options",
+    [None, "Approve", [123]],
+    ids=["none", "string", "non-str-element"],
+)
+def test_structured_response_refuses_malformed_chosen_options(chosen_options: object) -> None:
+    with pytest.raises(
+        PermissionError, match="Malformed ApprovalOperator output: chosen_options is required"
+    ):
+        parse_approval_output(
+            {
+                "chosen_options": chosen_options,
+                "params_input": {"approval_note": "Looks right."},
+                "responded_by_user": {"id": "approver-1"},
+                "timedout": False,
+            },
+            approver_ids=_APPROVER_IDS,
         )
 
 
@@ -172,14 +237,6 @@ def test_audited_approval_persists_the_actor_and_note_before_returning() -> None
     assert events[0].decision_actor == "approver-1"
     assert events[0].decision_note == "Reviewed exact target counts."
     assert events[0].decision_fingerprint
-    assert decision.fingerprint
-    assert decision.fingerprint == events[0].decision_fingerprint
-
-
-def test_audited_approval_returns_fingerprint_matching_persisted_event() -> None:
-    events: list[AuditEvent] = []
-    decision = _record_approval(events)
-
     assert decision.fingerprint
     assert decision.fingerprint == events[0].decision_fingerprint
 
@@ -478,14 +535,127 @@ def test_recorder_persists_once_before_returning() -> None:
     assert decision.audit_event_id == events[0].event_id
 
 
-def test_recorder_composes_provider_shaped_parser() -> None:
-    events: list[AuditEvent] = []
-    decision = _record_approval(events)
+_PROVIDER_OUTCOMES = [
+    pytest.param(
+        {
+            "chosen_options": ["Approve"],
+            "params_input": {"approval_note": "Reviewed exact target counts."},
+            "responded_by_user": {"id": "approver-1"},
+            "timedout": False,
+        },
+        "Approve",
+        id="approve",
+    ),
+    pytest.param(
+        {
+            "chosen_options": ["Reject"],
+            "params_input": {"approval_note": "Target scope needs review."},
+            "responded_by_user": {"id": "approver-1"},
+            "timedout": False,
+        },
+        "Reject",
+        id="reject",
+    ),
+    pytest.param(
+        {
+            "chosen_options": ["Reject"],
+            "params_input": {"approval_note": ""},
+            "responded_by_user": None,
+            "timedout": True,
+        },
+        "Timeout",
+        id="timeout",
+    ),
+]
 
-    assert decision.decision == "Approve"
-    assert decision.actor == "approver-1"
-    assert decision.note == "Reviewed exact target counts."
+
+@pytest.mark.parametrize(("output", "expected_decision"), _PROVIDER_OUTCOMES)
+def test_parse_approval_output_delegates_once_to_validate_human_decision(
+    monkeypatch: pytest.MonkeyPatch,
+    output: dict[str, object],
+    expected_decision: str,
+) -> None:
+    calls = 0
+    real_validate = hitl.validate_human_decision
+
+    def spy(decision: HumanDecision, *, approver_ids: set[str]) -> HumanDecision:
+        nonlocal calls
+        calls += 1
+        return real_validate(decision, approver_ids=approver_ids)
+
+    monkeypatch.setattr(hitl, "validate_human_decision", spy)
+
+    decision = parse_approval_output(output, approver_ids=_APPROVER_IDS)
+
+    assert decision.decision == expected_decision
+    assert calls == 1
+
+
+@pytest.mark.parametrize(("output", "expected_decision"), _PROVIDER_OUTCOMES)
+def test_record_human_decision_validates_provider_output_once(
+    monkeypatch: pytest.MonkeyPatch,
+    output: dict[str, object],
+    expected_decision: str,
+) -> None:
+    calls = 0
+    real_validate = hitl.validate_human_decision
+
+    def spy(decision: HumanDecision, *, approver_ids: set[str]) -> HumanDecision:
+        nonlocal calls
+        calls += 1
+        return real_validate(decision, approver_ids=approver_ids)
+
+    monkeypatch.setattr(hitl, "validate_human_decision", spy)
+    report = seeded_failure_report()
+    events: list[AuditEvent] = []
+
+    decision = record_human_decision(
+        output,
+        approver_ids=_APPROVER_IDS,
+        quality_run_id=report.run_id,
+        predecessor=quality_report_event(report),
+        persist=events.append,
+    )
+
+    assert calls == 1
+    assert decision.decision == expected_decision
     assert len(events) == 1
     assert decision.audit_event_id == events[0].event_id
     assert decision.fingerprint == events[0].decision_fingerprint
     assert decision.fingerprint == human_decision_fingerprint(decision)
+
+
+def test_record_human_decision_validates_existing_decision_once_without_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    real_validate = hitl.validate_human_decision
+
+    def spy(decision: HumanDecision, *, approver_ids: set[str]) -> HumanDecision:
+        nonlocal calls
+        calls += 1
+        return real_validate(decision, approver_ids=approver_ids)
+
+    def fail_parse(*_: object, **__: object) -> HumanDecision:
+        raise AssertionError("parse_approval_output must not run for an existing HumanDecision")
+
+    monkeypatch.setattr(hitl, "validate_human_decision", spy)
+    monkeypatch.setattr(hitl, "parse_approval_output", fail_parse)
+    report = seeded_failure_report()
+    events: list[AuditEvent] = []
+
+    decision = record_human_decision(
+        HumanDecision(
+            decision="Approve",
+            actor="approver-1",
+            note="Reviewed exact target counts.",
+        ),
+        approver_ids=_APPROVER_IDS,
+        quality_run_id=report.run_id,
+        predecessor=quality_report_event(report),
+        persist=events.append,
+    )
+
+    assert calls == 1
+    assert len(events) == 1
+    assert decision.audit_event_id == events[0].event_id

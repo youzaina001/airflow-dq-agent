@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
@@ -18,13 +18,19 @@ class TargetSetLimitExceededError(ValueError):
     """Raised when a remediation target set exceeds the configured row safety cap."""
 
 
+class TargetSetRechecker(Protocol):
+    """Recomputes an executable item's target set inside the caller's transaction."""
+
+    def recheck(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet: ...
+
+
 def _fingerprint_target_rows(table: str, rows: list[tuple[Any, ...]]) -> str:
     """Fingerprint ordered primary-key tuples without retaining them in a plan or audit event."""
     return canonical_fingerprint({"table": table, "primary_keys": rows})
 
 
 class PostgresTargetSetResolver:
-    """Read controlled targets at compile time and lock/recheck them at apply time."""
+    """Read controlled targets at compile time and recheck them inside the apply transaction."""
 
     def __init__(
         self,
@@ -79,29 +85,22 @@ class PostgresTargetSetResolver:
                 connection, rendered.target_sql, rendered.target_params, table, max_rows=cap
             )
 
-    def _resolve_existing_item(
-        self, connection: Connection, item: ExecutablePlanItem, *, run_id: str
-    ) -> TargetSet:
+    def recheck(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet:
+        """Recompute the item's target summary inside the caller's transaction.
+
+        Apply and dry run use the same query: it never depends on which run issues it, and it
+        is capped at the planned count plus one row so a grown target set is detected without
+        reading it all. PostgreSQL row locks (FOR UPDATE / FOR SHARE) require UPDATE on the
+        source table, and dq_apply is SELECT-only there, so the transaction's SERIALIZABLE
+        isolation is what freezes the snapshot.
+        """
         cap = item.target_set.count
         rendered = get_governed_action(item.action_id).render(
-            table=item.table, params=item.params, run_id=run_id, target_row_limit=cap + 1
+            table=item.table, params=item.params, run_id="target-recheck", target_row_limit=cap + 1
         )
         return self._select(
             connection, rendered.target_sql, rendered.target_params, item.table, max_rows=cap
         )
-
-    def lock_and_resolve(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet:
-        """Recheck the admitted target set inside the apply transaction.
-
-        PostgreSQL row locks (FOR UPDATE / FOR SHARE) require UPDATE on the
-        source table. dq_apply is SELECT-only there, so the apply transaction's
-        SERIALIZABLE isolation is what freezes the snapshot.
-        """
-        return self._resolve_existing_item(connection, item, run_id="apply")
-
-    def resolve_item(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet:
-        """Recompute a target summary in a read-only dry-run transaction."""
-        return self._resolve_existing_item(connection, item, run_id="dry-run")
 
     @staticmethod
     def _select(

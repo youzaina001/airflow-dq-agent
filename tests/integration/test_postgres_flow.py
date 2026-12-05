@@ -7,7 +7,7 @@ from sqlalchemy import text
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.agent import run_proposal_agent
-from airflow_dq_agent.apply import apply_plan
+from airflow_dq_agent.apply import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.models import (
     CheckStatus,
     DecisionBinding,
@@ -136,12 +136,10 @@ def test_seed_suite_dry_run_and_copy_quarantine(
     assert decision_audit_event.predecessor_ids == [review_audit_event.event_id]
     assert review_audit_event.predecessor_ids == [evaluation_audit_event.event_id]
     assert admission.decision_event_id == decision_audit_event.event_id
-    dry_run = apply_plan(
+    dry_run = dry_run_plan(
         plan,
         evaluation,
-        admission,
         report=report,
-        dry_run=True,
         engine=engine,
         run_id="integration-dry",
     )
@@ -152,9 +150,8 @@ def test_seed_suite_dry_run_and_copy_quarantine(
     applied = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,
         run_id="integration-apply",
     )

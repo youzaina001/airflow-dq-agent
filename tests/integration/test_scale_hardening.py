@@ -10,7 +10,7 @@ from sqlalchemy.engine import Connection
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.agent import run_proposal_agent
-from airflow_dq_agent.apply import apply_plan
+from airflow_dq_agent.apply import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.models import (
     CheckStatus,
     DecisionBinding,
@@ -205,12 +205,10 @@ def test_postgres_bounded_target_set_blocks_over_cap_and_apply_fails_closed_on_g
 
         captured.clear()
         with pytest.raises(PermissionError, match="controlled target set changed"):
-            apply_plan(
+            dry_run_plan(
                 plan,
                 evaluation,
-                admission,
                 report=report,
-                dry_run=True,
                 engine=engine,
                 run_id="scale-hardening-dry-run",
             )
@@ -227,9 +225,8 @@ def test_postgres_bounded_target_set_blocks_over_cap_and_apply_fails_closed_on_g
             apply_plan(
                 plan,
                 evaluation,
-                admission,
+                apply_admission=admission,
                 report=report,
-                dry_run=False,
                 engine=engine,
                 run_id="scale-hardening-apply",
             )

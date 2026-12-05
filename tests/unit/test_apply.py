@@ -1,5 +1,7 @@
+import inspect
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from tests.settings_isolation import use_settings_without_dotenv
 
 import airflow_dq_agent.action_definitions as action_definitions
 from airflow_dq_agent.action_definitions import get_governed_action
-from airflow_dq_agent.apply.executor import _set_controlled_transaction_mode, apply_plan
+from airflow_dq_agent.apply.executor import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.fingerprints import (
     canonical_fingerprint,
     report_payload_fingerprint,
@@ -31,10 +33,11 @@ from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.planning import compile_remediation_plan
-from airflow_dq_agent.planning.admission import create_apply_admission
+from airflow_dq_agent.planning.admission import AdmissionExpiredError, create_apply_admission
 from airflow_dq_agent.planning.review import build_approval_review
 from airflow_dq_agent.traces import InMemoryAuditRepository
 from airflow_dq_agent.traces.lineage import apply_result_event, decision_event, review_event
+from airflow_dq_agent.traces.writer import TRACE_FILENAME
 
 
 @pytest.fixture(autouse=True)
@@ -83,10 +86,7 @@ class _MatchingTargetResolver:
     def __init__(self, **_: object) -> None:
         pass
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        return item.target_set  # type: ignore[union-attr]
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         return item.target_set  # type: ignore[union-attr]
 
 
@@ -126,6 +126,16 @@ class _MutationRecordingEngine:
 class _NoopAuditSink:
     def append(self, _: object) -> None:
         pass
+
+
+class _RecordingTrail:
+    """An audit trail double that keeps the events it is given."""
+
+    def __init__(self, events: list[object]) -> None:
+        self._events = events
+
+    def append(self, event: object) -> None:
+        self._events.append(event)
 
 
 class _ParamRecordingConnection:
@@ -175,26 +185,27 @@ class _CommitTrackingEngine:
 class _JsonlFaultAfterCommit:
     """Raises at the real JSONL append seam, but only once the warehouse txn has committed."""
 
-    def __init__(self, transaction: _CommitTrackingTransaction) -> None:
+    def __init__(
+        self,
+        transaction: _CommitTrackingTransaction,
+        fault_type: type[Exception] = OSError,
+    ) -> None:
         self._transaction = transaction
+        self._fault_type = fault_type
         self.events: list[object] = []
         self.append_after_commit = False
 
     def append(self, event: object) -> None:
         self.append_after_commit = self._transaction.committed
         self.events.append(event)
-        raise OSError("jsonl export fault")
+        raise self._fault_type("jsonl export fault")
 
 
 class _LockBoomResolver:
     def __init__(self, **_: object) -> None:
         pass
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        del item
-        raise AssertionError("mutation apply must lock, not resolve")
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         del item
         raise RuntimeError("lock failed before mutation")
 
@@ -285,18 +296,15 @@ def test_dry_run_retains_applied_steps_on_the_result(
     evaluation = evaluate_plan(plan)
     if evaluation.audit_event_id is None:
         evaluation = evaluation.model_copy(update={"audit_event_id": "eval-event-1"})
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
 
-    result = apply_plan(
+    result = dry_run_plan(
         plan,
         evaluation,
         report=scoped_report,
-        dry_run=True,
         engine=_RecordingEngine(),  # type: ignore[arg-type]
         run_id="unit-dry-run",
+        resolver=_MatchingTargetResolver(),
     )
 
     assert len(result.steps) == 1
@@ -375,19 +383,16 @@ def test_apply_uses_each_governed_action_mutation_capability(
         audit_repository=InMemoryAuditRepository([shown, event]),
     )
     engine = _MutationRecordingEngine()
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr("airflow_dq_agent.apply.executor.JsonlAuditSink", _NoopAuditSink)
 
     result = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=scoped_report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
+        resolver=_MatchingTargetResolver(),
+        audit_sink=_NoopAuditSink(),
     )
 
     executed_mutations = [
@@ -407,25 +412,19 @@ def test_jsonl_fault_after_commit_keeps_terminal_apply_success(
     engine = _CommitTrackingEngine()
     sink = _JsonlFaultAfterCommit(engine.transaction)
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     with caplog.at_level(logging.WARNING, logger="airflow_dq_agent.apply.executor"):
         result = apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-jsonl-fault",
             audit_sink=sink,
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
         )
 
     statements = [sql for sql, _ in engine.transaction.connection.calls]
@@ -456,8 +455,7 @@ def test_jsonl_fault_after_commit_keeps_terminal_apply_success(
 
 
 @pytest.mark.parametrize("fault_type", [OSError, ValueError])
-def test_default_jsonl_sink_fault_after_commit_keeps_apply_success(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_failing_supplementary_export_after_commit_keeps_apply_success(
     caplog: pytest.LogCaptureFixture,
     fault_type: type[Exception],
 ) -> None:
@@ -465,42 +463,82 @@ def test_default_jsonl_sink_fault_after_commit_keeps_apply_success(
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _CommitTrackingEngine()
     lineage: list[object] = []
-    appended_after_commit: list[bool] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
-
-    def _boom(self: object, event: object) -> None:
-        del event
-        appended_after_commit.append(engine.transaction.committed)
-        raise fault_type("jsonl export fault")
-
-    monkeypatch.setattr("airflow_dq_agent.apply.executor.JsonlAuditSink.append", _boom)
+    sink = _JsonlFaultAfterCommit(engine.transaction, fault_type)
 
     with caplog.at_level(logging.WARNING, logger="airflow_dq_agent.apply.executor"):
         result = apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
-            run_id="unit-jsonl-default-sink-fault",
+            clock=lambda: now,
+            run_id="unit-jsonl-export-fault",
+            audit_sink=sink,
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
         )
 
     assert result.dry_run is False
     assert result.fingerprint
     assert engine.transaction.committed
-    assert appended_after_commit == [True]
+    assert sink.append_after_commit
     assert lineage == []
     assert fault_type.__name__ in caplog.text
     assert "jsonl export fault" not in caplog.text
     assert "sample_failures" not in caplog.text
+
+
+def _trace_kinds(directory: Path) -> list[str]:
+    path = directory / TRACE_FILENAME
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    return [str(json.loads(line)["kind"]) for line in lines]
+
+
+def test_a_committed_apply_exports_to_the_default_jsonl_sink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_settings_without_dotenv(monkeypatch)
+    monkeypatch.setenv("TRACES_DIR", str(tmp_path))
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+
+    apply_plan(
+        plan,
+        evaluation,
+        apply_admission=admission,
+        report=report,
+        engine=_CommitTrackingEngine(),  # type: ignore[arg-type]
+        clock=lambda: now,
+        run_id="unit-default-sink",
+        resolver=_MatchingTargetResolver(),
+    )
+
+    assert _trace_kinds(tmp_path) == ["apply_succeeded"]
+
+
+def test_a_refused_apply_records_apply_failed_through_the_default_audit_trail(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_settings_without_dotenv(monkeypatch)
+    monkeypatch.setenv("TRACES_DIR", str(tmp_path))
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+
+    with pytest.raises(RuntimeError, match="lock failed before mutation"):
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=_CommitTrackingEngine(),  # type: ignore[arg-type]
+            clock=lambda: now,
+            run_id="unit-default-trail",
+            audit_sink=_NoopAuditSink(),
+            resolver=_LockBoomResolver(),
+        )
+
+    assert _trace_kinds(tmp_path) == ["apply_failed"]
 
 
 class _RecoveryConnection:
@@ -545,6 +583,8 @@ class _RecoveryConnection:
                 {"rowcount": 1, "scalar": lambda self: None, "first": lambda self: None},
             )()
         if admission_id is not None and "committed_apply_result" in sql:
+            if self._engine.lookup_error is not None:
+                raise self._engine.lookup_error
             row = self._engine.committed.get(admission_id)
 
             class _CommittedResult:
@@ -560,6 +600,10 @@ class _RecoveryConnection:
                     )
 
             return _CommittedResult()
+        if self._engine.mutation_error is not None and sql.lstrip().upper().startswith(
+            ("INSERT", "UPDATE", "DELETE")
+        ):
+            raise self._engine.mutation_error
         return type(
             "Result",
             (),
@@ -585,6 +629,8 @@ class _RecoveryEngine:
         self.committed: dict[str, dict[str, object]] = {}
         self.fail_record_for: set[str] = set()
         self.fail_record_serialization_for: set[str] = set()
+        self.lookup_error: Exception | None = None
+        self.mutation_error: Exception | None = None
         self.transactions: list[_RecoveryTransaction] = []
 
     def begin(self) -> _RecoveryTransaction:
@@ -601,9 +647,7 @@ class _RecoveryEngine:
         return [sql for sql in self.all_sqls() if sql.lstrip().startswith("INSERT INTO")]
 
 
-def test_retry_of_committed_admission_returns_the_original_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_retry_of_committed_admission_returns_the_original_result() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _RecoveryEngine()
@@ -614,24 +658,18 @@ def test_retry_of_committed_admission_returns_the_original_result(
             sink.append(event)
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-recovery-first",
         audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
     inserts_after_first = len(engine.mutation_sqls())
     record_calls_after_first = engine.all_sqls().count("record_apply_result")
@@ -639,13 +677,14 @@ def test_retry_of_committed_admission_returns_the_original_result(
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-recovery-second",
         audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
 
     assert first.admission_id == admission.admission_id
@@ -665,9 +704,7 @@ def test_retry_of_committed_admission_returns_the_original_result(
     assert "apply_failed" not in kinds
 
 
-def test_unknown_committed_result_fails_closed_without_apply_failed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_unknown_committed_result_fails_closed_without_apply_failed() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _RecoveryEngine()
@@ -679,25 +716,19 @@ def test_unknown_committed_result_fails_closed_without_apply_failed(
             sink.append(event)
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     with pytest.raises(PermissionError, match="could not be recovered"):
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-unknown-commit",
             audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
         )
 
     assert engine.mutation_sqls() == []
@@ -705,9 +736,8 @@ def test_unknown_committed_result_fails_closed_without_apply_failed(
     assert "apply_failed" not in kinds
 
 
-def test_recovery_refuses_a_tampered_committed_binding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("expired_retry", [False, True])
+def test_recovery_refuses_a_tampered_committed_binding(expired_retry: bool) -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _RecoveryEngine()
@@ -718,91 +748,84 @@ def test_recovery_refuses_a_tampered_committed_binding(
             sink.append(event)
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-tamper-first",
         audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
     committed = engine.committed[admission.admission_id]
     body = committed["event_body"]
     assert isinstance(body, dict)
     body["plan_fingerprint"] = "forged-fingerprint"
     inserts_after_first = len(engine.mutation_sqls())
+    retry_time = admission.expires_at + timedelta(seconds=1) if expired_retry else now
 
-    with pytest.raises(PermissionError, match="does not bind the supplied payloads"):
+    with pytest.raises(PermissionError, match="does not bind the supplied payloads") as raised:
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: retry_time,
             run_id="unit-tamper-second",
             audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
         )
 
+    assert not isinstance(raised.value, AdmissionExpiredError)
     assert len(engine.mutation_sqls()) == inserts_after_first
     assert first.audit_event_id
     kinds = [getattr(event, "kind", None) for event in sink + lineage]  # type: ignore[operator]
     assert "apply_failed" not in kinds
+    if expired_retry:
+        retry_statements = engine.transactions[-1].connection.statements
+        assert retry_statements[0] == "SET TRANSACTION READ ONLY"
+        assert not any("SERIALIZABLE" in sql for sql in retry_statements)
 
 
-def test_integrity_error_loser_recovers_the_committed_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_integrity_error_loser_recovers_the_committed_result() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     winner = _RecoveryEngine()
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr("airflow_dq_agent.apply.executor.JsonlAuditSink", _NoopAuditSink)
 
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=winner,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-race-winner",
+        resolver=_MatchingTargetResolver(),
+        audit_sink=_NoopAuditSink(),
     )
 
     loser = _RecoveryEngine()
     loser.committed.update(winner.committed)
     loser.fail_record_for.add(admission.admission_id)
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=loser,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-race-loser",
         audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
 
     assert second.apply_result_id == first.apply_result_id
@@ -823,47 +846,39 @@ def _serialization_failure() -> OperationalError:
     )
 
 
-def test_serialization_failure_loser_recovers_when_a_result_exists(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_serialization_failure_loser_recovers_when_a_result_exists() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     winner = _RecoveryEngine()
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr("airflow_dq_agent.apply.executor.JsonlAuditSink", _NoopAuditSink)
 
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=winner,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-serialization-winner",
+        resolver=_MatchingTargetResolver(),
+        audit_sink=_NoopAuditSink(),
     )
 
     loser = _RecoveryEngine()
     loser.committed.update(winner.committed)
     loser.fail_record_serialization_for.add(admission.admission_id)
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=loser,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-serialization-loser",
         audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
 
     assert second.apply_result_id == first.apply_result_id
@@ -873,9 +888,7 @@ def test_serialization_failure_loser_recovers_when_a_result_exists(
     assert "apply_failed" not in kinds
 
 
-def test_serialization_failure_without_committed_result_reports_unknown(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_serialization_failure_without_committed_result_reports_unknown() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _RecoveryEngine()
@@ -887,25 +900,19 @@ def test_serialization_failure_without_committed_result_reports_unknown(
             sink.append(event)
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     with pytest.raises(PermissionError, match="could not be recovered"):
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-serialization-unknown",
             audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
         )
 
     assert engine.committed == {}
@@ -913,9 +920,7 @@ def test_serialization_failure_without_committed_result_reports_unknown(
     assert "apply_failed" not in kinds
 
 
-def test_expired_admission_with_committed_result_returns_it_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_expired_admission_with_committed_result_returns_it_read_only() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _RecoveryEngine()
@@ -926,24 +931,18 @@ def test_expired_admission_with_committed_result_returns_it_read_only(
             sink.append(event)
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-expiry-first",
         audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
     inserts_after_first = len(engine.mutation_sqls())
     expired = now + timedelta(hours=25)
@@ -951,13 +950,14 @@ def test_expired_admission_with_committed_result_returns_it_read_only(
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=expired,
+        clock=lambda: expired,
         run_id="unit-expiry-second",
         audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
 
     assert second.apply_result_id == first.apply_result_id
@@ -968,9 +968,7 @@ def test_expired_admission_with_committed_result_returns_it_read_only(
     assert "apply_failed" not in kinds
 
 
-def test_expiry_after_target_resolution_refuses_without_writing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_expiry_after_target_resolution_refuses_without_writing() -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     assert now < admission.expires_at
@@ -988,36 +986,25 @@ def test_expiry_after_target_resolution_refuses_without_writing(
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, item: object) -> TargetSet:
-            del item
-            raise AssertionError("mutation apply must lock, not resolve")
-
-        def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+        def recheck(self, _: object, item: object) -> TargetSet:
             target = item.target_set  # type: ignore[union-attr]
             resolved["done"] = True
             return target
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _ExpireAfterResolve
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     try:
         outcome: object = apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
             clock=clock,
             run_id="unit-expiry-during-resolve",
             audit_sink=_NoopAuditSink(),
+            resolver=_ExpireAfterResolve(),
+            audit_trail=_RecordingTrail(lineage),
         )
     except PermissionError as exc:
         outcome = exc
@@ -1039,9 +1026,105 @@ def test_expiry_after_target_resolution_refuses_without_writing(
     assert "apply_succeeded" not in kinds
 
 
-def test_committed_admission_expired_during_resolution_returns_original_result(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_expiry_while_the_deadline_is_armed_stops_before_the_next_statement() -> None:
+    """Time spent setting the timeouts counts, so the clock is read again once they are set."""
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    expired_at = admission.expires_at + timedelta(seconds=1)
+
+    def clock() -> datetime:
+        # Inside the lifetime until SET LOCAL lock_timeout has run, past it from then on.
+        timeouts_set = any(
+            "lock_timeout" in sql for sql, _params in engine.transaction.connection.calls
+        )
+        return expired_at if timeouts_set else now
+
+    lineage: list[object] = []
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired"):
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=clock,
+            run_id="unit-expiry-while-arming",
+            audit_sink=_NoopAuditSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    statements = [sql for sql, _params in engine.transaction.connection.calls]
+    assert "lock_timeout" in statements[-1]
+    assert [sql for sql in statements if "admission_consumed" in sql] == []
+    assert [sql for sql in statements if "record_apply_result" in sql] == []
+    assert [
+        sql for sql in statements if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ] == []
+    assert engine.transaction.rolled_back
+    assert engine.transaction.committed is False
+    assert "apply_succeeded" not in [getattr(event, "kind", None) for event in lineage]
+
+
+def test_an_expired_admission_without_a_committed_result_is_refused_with_the_typed_error() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired"):
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
+            run_id="unit-expired-at-entry",
+            audit_sink=_NoopAuditSink(),
+        )
+
+    statements = [sql for sql, _params in engine.transaction.connection.calls]
+    assert [
+        sql for sql in statements if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ] == []
+    assert [sql for sql in statements if "admission_consumed" in sql] == []
+
+
+def test_a_refusal_that_only_mentions_expiry_is_not_an_expired_admission() -> None:
+    """Expiry recovery follows the error type; the same words in another refusal do not count."""
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    lineage: list[object] = []
+
+    class _LookalikeResolver:
+        def __init__(self, **_: object) -> None:
+            pass
+
+        def recheck(self, _: object, item: object) -> TargetSet:
+            raise PermissionError("Refusing apply: apply admission has expired")
+
+    with pytest.raises(PermissionError, match="apply admission has expired") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=lambda: now,
+            run_id="unit-lookalike-expiry",
+            audit_sink=_NoopAuditSink(),
+            resolver=_LookalikeResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert not isinstance(raised.value, AdmissionExpiredError)
+    assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
+
+
+def test_committed_admission_expired_during_resolution_returns_original_result() -> None:
     """A retry that is still valid at entry, then expires inside the transaction, stays read-only."""
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
@@ -1056,24 +1139,18 @@ def test_committed_admission_expired_during_resolution_returns_original_result(
         return now if readings["n"] == 1 else expired_at
 
     lineage: list[object] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _MatchingTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-expiry-committed-first",
         audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
     inserts_after_first = len(engine.mutation_sqls())
     readings["n"] = 0
@@ -1081,14 +1158,14 @@ def test_committed_admission_expired_during_resolution_returns_original_result(
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
         clock=clock,
         run_id="unit-expiry-committed-second",
         audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail(lineage),
     )
 
     assert second.apply_result_id == first.apply_result_id
@@ -1110,13 +1187,6 @@ def test_pre_commit_apply_failure_still_emits_apply_failed(
     engine = _CommitTrackingEngine()
     lineage: list[object] = []
     factory_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _LockBoomResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
 
     def _spy(*args: object, **kwargs: object) -> object:
         factory_calls.append((args, kwargs))
@@ -1128,12 +1198,13 @@ def test_pre_commit_apply_failure_still_emits_apply_failed(
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             audit_sink=_NoopAuditSink(),
+            resolver=_LockBoomResolver(),
+            audit_trail=_RecordingTrail(lineage),
         )
 
     apply_records = [
@@ -1162,19 +1233,52 @@ def test_pre_commit_apply_failure_still_emits_apply_failed(
 
 
 def test_apply_uses_a_serializable_snapshot_before_target_locking() -> None:
-    connection = _RecordingConnection()
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    statements_before_recheck: list[str] = []
 
-    _set_controlled_transaction_mode(connection, dry_run=False)
+    class _SnapshotCheckingResolver:
+        def recheck(self, _: object, item: object) -> TargetSet:
+            statements_before_recheck.extend(
+                sql for sql, _params in engine.transaction.connection.calls
+            )
+            return item.target_set  # type: ignore[union-attr]
 
-    assert connection.statements == ["SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"]
+    apply_plan(
+        plan,
+        evaluation,
+        apply_admission=admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        clock=lambda: now,
+        run_id="unit-serializable-apply",
+        audit_sink=_NoopAuditSink(),
+        resolver=_SnapshotCheckingResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+
+    all_statements = [sql for sql, _params in engine.transaction.connection.calls]
+    assert statements_before_recheck[0] == "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+    assert all_statements.count("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE") == 1
 
 
 def test_dry_run_uses_the_same_serializable_snapshot_and_read_only_authority() -> None:
-    connection = _RecordingConnection()
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, _admission, report = _approved_quarantine_plan(now)
+    engine = _RecordingEngine()
 
-    _set_controlled_transaction_mode(connection, dry_run=True)
+    dry_run_plan(
+        plan,
+        evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        run_id="unit-serializable-dry-run",
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
 
-    assert connection.statements == [
+    assert engine.transaction.connection.statements == [
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         "SET TRANSACTION READ ONLY",
     ]
@@ -1271,11 +1375,10 @@ def test_dry_run_refuses_missing_evaluation_audit_event_id_before_connecting() -
     for bad_audit_id in (None, "", "   "):
         missing = evaluation.model_copy(update={"audit_event_id": bad_audit_id})
         with pytest.raises(ValueError, match="persisted predecessor audit event id"):
-            apply_plan(
+            dry_run_plan(
                 plan,
                 missing,
                 report=scoped_report,
-                dry_run=True,
                 engine=tracker,  # type: ignore[arg-type]
                 run_id="unit-dry-run-missing-audit-id",
             )
@@ -1313,25 +1416,19 @@ def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, __: object) -> TargetSet:
+        def recheck(self, _: object, __: object) -> TargetSet:
             return TargetSet(count=99, fingerprint="targets:drifted")
 
-        def lock_and_resolve(self, _: object, __: object) -> TargetSet:
-            return TargetSet(count=99, fingerprint="targets:drifted")
-
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _DriftedTargetResolver
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
 
     with pytest.raises(PermissionError, match="controlled target set changed"):
-        apply_plan(
+        dry_run_plan(
             plan,
             evaluation,
             report=scoped_report,
-            dry_run=True,
             engine=_RecordingEngine(),  # type: ignore[arg-type]
             run_id="unit-dry-run-drift",
+            resolver=_DriftedTargetResolver(),
         )
 
     events = [
@@ -1343,9 +1440,9 @@ def test_dry_run_target_drift_raises_permission_error_and_emits_apply_failed(
     assert events[0]["predecessor_ids"] == ["eval-event-1"]
 
 
-@pytest.mark.parametrize("dry_run", [True, False])
-def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dry_run: bool
+@pytest.mark.parametrize("entry_point", ["dry_run_plan", "apply_plan"])
+def test_target_set_limit_exceeded_becomes_a_drift_permission_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry_point: str
 ) -> None:
     from airflow_dq_agent.planning.targets import TargetSetLimitExceededError
 
@@ -1358,36 +1455,38 @@ def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error
         def __init__(self, **_: object) -> None:
             pass
 
-        def resolve_item(self, _: object, __: object) -> TargetSet:
+        def recheck(self, _: object, __: object) -> TargetSet:
             raise TargetSetLimitExceededError("target set for fact_orders exceeded safety cap")
 
-        def lock_and_resolve(self, _: object, __: object) -> TargetSet:
-            raise TargetSetLimitExceededError("target set for fact_orders exceeded safety cap")
-
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver", _ExceededTargetResolver
-    )
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.append_event",
-        lambda event, **_: lineage.append(event),
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
 
     with pytest.raises(
         PermissionError,
         match="Refusing apply: controlled target set changed after plan compilation",
     ):
-        apply_plan(
-            plan,
-            evaluation,
-            admission,
-            report=report,
-            dry_run=dry_run,
-            engine=engine,  # type: ignore[arg-type]
-            now=now,
-            run_id=f"unit-limit-exceeded-{'dry' if dry_run else 'apply'}",
-            audit_sink=_NoopAuditSink(),
-        )
+        if entry_point == "dry_run_plan":
+            dry_run_plan(
+                plan,
+                evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+                report=report,
+                engine=engine,  # type: ignore[arg-type]
+                run_id="unit-limit-exceeded-dry",
+                resolver=_ExceededTargetResolver(),
+                audit_trail=_RecordingTrail(lineage),
+            )
+        else:
+            apply_plan(
+                plan,
+                evaluation,
+                apply_admission=admission,
+                report=report,
+                engine=engine,  # type: ignore[arg-type]
+                clock=lambda: now,
+                run_id="unit-limit-exceeded-apply",
+                audit_sink=_NoopAuditSink(),
+                resolver=_ExceededTargetResolver(),
+                audit_trail=_RecordingTrail(lineage),
+            )
 
     assert engine.transaction.rolled_back
     assert not engine.transaction.committed
@@ -1396,3 +1495,417 @@ def test_apply_plan_converts_target_set_limit_exceeded_to_drift_permission_error
         for sql, _ in engine.transaction.connection.calls
     )
     assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
+
+
+def test_dry_run_and_apply_are_two_entry_points_with_no_dry_run_switch() -> None:
+    apply_parameters = inspect.signature(apply_plan).parameters
+    dry_run_parameters = inspect.signature(dry_run_plan).parameters
+
+    assert "dry_run" not in apply_parameters
+    assert "dry_run" not in dry_run_parameters
+    assert "admission" not in apply_parameters
+    assert "now" not in apply_parameters
+    assert apply_parameters["apply_admission"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert apply_parameters["apply_admission"].default is inspect.Parameter.empty
+    # Nothing that only a mutation needs can be passed to a dry run.
+    assert {"apply_admission", "admission", "now", "clock", "audit_sink"}.isdisjoint(
+        dry_run_parameters
+    )
+
+
+def test_apply_plan_rejects_legacy_pr3_admission_and_now_call_shapes_before_connecting() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+
+    class _BeginTrackingEngine:
+        def __init__(self) -> None:
+            self.url = make_url("postgresql+psycopg://dq:dq@localhost:5433/warehouse")
+            self.begin_calls = 0
+
+        def begin(self) -> None:
+            self.begin_calls += 1
+            raise AssertionError("engine.begin() must not be called")
+
+    tracker = _BeginTrackingEngine()
+
+    with pytest.raises(TypeError, match="positional"):
+        apply_plan(  # type: ignore[call-arg,misc]
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+    with pytest.raises(TypeError, match="admission"):
+        apply_plan(  # type: ignore[call-arg]
+            plan,
+            evaluation,
+            admission=admission,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+    with pytest.raises(TypeError, match="apply_admission"):
+        apply_plan(  # type: ignore[call-arg]
+            plan,
+            evaluation,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+    with pytest.raises(TypeError, match="now"):
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            now=now,  # type: ignore[call-arg]
+        )
+
+    assert tracker.begin_calls == 0
+
+
+def test_a_failing_dry_run_append_is_not_reported_as_a_second_failure() -> None:
+    """The dry run event is appended after the read only transaction committed.
+
+    Its own failure must surface as it is. Reporting it as an `apply_failed` event would be a
+    second append to the trail that just refused the first.
+    """
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, _admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    trail = _JsonlFaultAfterCommit(engine.transaction)
+
+    with pytest.raises(OSError, match="jsonl export fault"):
+        dry_run_plan(
+            plan,
+            evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            run_id="unit-dry-run-append-fault",
+            resolver=_MatchingTargetResolver(),
+            audit_trail=trail,
+        )
+
+    assert engine.transaction.committed
+    assert trail.append_after_commit
+    assert [getattr(event, "kind", None) for event in trail.events] == ["dry_run"]
+
+
+def test_dry_run_refuses_more_than_one_warehouse_source_before_connecting() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, _admission, report = _approved_quarantine_plan(now)
+    dsn = "postgresql+psycopg://dq:dq@localhost:5433/warehouse"
+
+    with pytest.raises(ValueError, match="dry_run_plan accepts one of binding, engine, or dsn"):
+        dry_run_plan(
+            plan,
+            evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+            report=report,
+            engine=_RecordingEngine(dsn),  # type: ignore[arg-type]
+            dsn=dsn,
+        )
+
+
+def test_entry_expiry_swallows_a_failing_recovery_lookup_and_refuses(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    engine.lookup_error = RuntimeError("recovery lookup unavailable")
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with (
+        caplog.at_level(logging.WARNING, logger="airflow_dq_agent"),
+        pytest.raises(AdmissionExpiredError, match="apply admission has expired"),
+    ):
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
+            run_id="unit-entry-expiry-lookup-error",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert "expired-admission recovery lookup failed" in caplog.text
+    assert any("committed_apply_result" in sql for sql in engine.all_sqls())
+    assert engine.mutation_sqls() == []
+    assert not any("record_apply_result" in sql for sql in engine.all_sqls())
+    assert lineage == []
+    assert sink == []
+
+
+@pytest.mark.parametrize("trigger", ["precheck", "record_integrity_error"])
+def test_consumed_recovery_propagates_a_failing_lookup_without_apply_failed(
+    trigger: str,
+) -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    if trigger == "precheck":
+        engine.consumed.add(admission.admission_id)
+    else:
+        engine.fail_record_for.add(admission.admission_id)
+    lookup_boom = RuntimeError("recovery lookup unavailable")
+    engine.lookup_error = lookup_boom
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(RuntimeError, match="recovery lookup unavailable") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=lambda: now,
+            run_id=f"unit-consumed-lookup-error-{trigger}",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value is lookup_boom
+    if trigger == "precheck":
+        assert engine.mutation_sqls() == []
+    assert lineage == []
+    assert sink == []
+
+
+@pytest.mark.parametrize("trigger", ["serialization_failure", "in_transaction_expiry"])
+def test_serialization_or_in_transaction_expiry_propagates_a_failing_lookup_without_apply_failed(
+    trigger: str,
+) -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    lookup_boom = RuntimeError("recovery lookup unavailable")
+    engine.lookup_error = lookup_boom
+
+    def _fixed_clock() -> datetime:
+        return now
+
+    clock: Callable[[], datetime] = _fixed_clock
+    if trigger == "serialization_failure":
+        engine.fail_record_serialization_for.add(admission.admission_id)
+    else:
+        expired_at = admission.expires_at + timedelta(seconds=1)
+        reads = {"count": 0}
+
+        def _expire_in_txn() -> datetime:
+            reads["count"] += 1
+            return now if reads["count"] == 1 else expired_at
+
+        clock = _expire_in_txn
+
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(RuntimeError, match="recovery lookup unavailable") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=clock,
+            run_id=f"unit-{trigger}-lookup-error",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value is lookup_boom
+    assert lineage == []
+    assert sink == []
+
+
+def test_in_transaction_expiry_without_committed_result_reraises_without_apply_failed() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    expired_at = admission.expires_at + timedelta(seconds=1)
+    reads = {"count": 0}
+
+    def clock() -> datetime:
+        reads["count"] += 1
+        return now if reads["count"] == 1 else expired_at
+
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=clock,
+            run_id="unit-in-txn-expiry-no-row",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value.__cause__ is None
+    assert any("committed_apply_result" in sql for sql in engine.all_sqls())
+    assert engine.mutation_sqls() == []
+    assert lineage == []
+    assert sink == []
+
+
+def test_mutation_integrity_error_is_not_treated_as_consumption_and_emits_apply_failed() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    mutation_boom = IntegrityError(
+        "INSERT INTO dq.quarantine_rows ...",
+        {},
+        Exception("check constraint failed"),
+    )
+    engine.mutation_error = mutation_boom
+    engine.lookup_error = AssertionError("recovery lookup must not run for a mutation error")
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(IntegrityError) as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            clock=lambda: now,
+            run_id="unit-mutation-integrity-error",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value is mutation_boom
+    assert not any("committed_apply_result" in sql for sql in engine.all_sqls())
+    assert not any("record_apply_result" in sql for sql in engine.all_sqls())
+    assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
+    assert sink == []
+
+
+def test_recovered_apply_skips_supplementary_jsonl_export() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    apply_plan(
+        plan,
+        evaluation,
+        apply_admission=admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        clock=lambda: now,
+        run_id="unit-recover-no-export-first",
+        audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+    recovery_sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            recovery_sink.append(event)
+
+    recovered = apply_plan(
+        plan,
+        evaluation,
+        apply_admission=admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        clock=lambda: now,
+        run_id="unit-recover-no-export-second",
+        audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+
+    assert recovered.run_id == "unit-recover-no-export-first"
+    assert recovery_sink == []
+
+
+def test_record_apply_result_params_are_assembled_before_final_deadline_arm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import airflow_dq_agent.apply.executor as executor_module
+
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    real_fingerprint = executor_module.canonical_fingerprint
+    real_dumps = executor_module.json.dumps
+    fingerprint_arm_counts: list[int] = []
+    json_dumps_arm_counts: list[int] = []
+
+    def _current_arm_count() -> int:
+        return sum(1 for sql, _ in engine.transaction.connection.calls if "lock_timeout" in sql)
+
+    def _spy_fingerprint(payload: object) -> str:
+        fingerprint_arm_counts.append(_current_arm_count())
+        return real_fingerprint(payload)
+
+    def _spy_dumps(*args: object, **kwargs: object) -> str:
+        json_dumps_arm_counts.append(_current_arm_count())
+        return real_dumps(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(executor_module, "canonical_fingerprint", _spy_fingerprint)
+    monkeypatch.setattr(executor_module.json, "dumps", _spy_dumps)
+
+    apply_plan(
+        plan,
+        evaluation,
+        apply_admission=admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        clock=lambda: now,
+        run_id="unit-prearm-record",
+        audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+
+    final_arm_count = _current_arm_count()
+    assert final_arm_count >= 3
+    assert fingerprint_arm_counts
+    assert json_dumps_arm_counts
+    assert max(fingerprint_arm_counts) < final_arm_count
+    assert max(json_dumps_arm_counts) < final_arm_count

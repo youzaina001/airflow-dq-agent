@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from sqlalchemy.engine import make_url
 from tests.settings_isolation import use_settings_without_dotenv
 
-from airflow_dq_agent.apply.executor import apply_plan
+from airflow_dq_agent.apply.executor import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.fingerprints import (
     canonical_fingerprint,
     canonical_json,
@@ -92,10 +92,7 @@ class _ParamsDerivedTargetResolver:
             params = {}
         return _target_set_from_received_params(params)
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        return self._resolve(item)
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         return self._resolve(item)
 
 
@@ -136,10 +133,7 @@ class _MatchingTargetResolver:
     def __init__(self, **_: object) -> None:
         pass
 
-    def resolve_item(self, _: object, item: object) -> TargetSet:
-        return item.target_set  # type: ignore[union-attr]
-
-    def lock_and_resolve(self, _: object, item: object) -> TargetSet:
+    def recheck(self, _: object, item: object) -> TargetSet:
         return item.target_set  # type: ignore[union-attr]
 
 
@@ -301,22 +295,18 @@ def test_admission_and_apply_refuse_column_and_target_set_tamper(
         )
     _assert_refusal_is_safe(admitted.value)
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="received payload") as applied:
         apply_plan(
             tampered,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-tamper",
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
     assert not engine.transaction.connection.statements
@@ -351,20 +341,15 @@ def test_admission_and_apply_refuse_report_payload_tamper_in_consistent_plan_for
         )
     _assert_refusal_is_safe(admitted.value)
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="quality report fingerprint") as applied:
-        apply_plan(
+        dry_run_plan(
             forged_plan,
             forged_evaluation,
             report=forged_report,
-            dry_run=True,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
     assert not engine.transaction.connection.statements
@@ -420,21 +405,16 @@ def test_admission_and_apply_refuse_rehashed_plan_retargeting_catalogued_check(
         )
     _assert_refusal_is_safe(admitted.value)
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="quality") as applied:
-        apply_plan(
+        dry_run_plan(
             retargeted,
             evaluation,
             report=origin_report,
-            dry_run=True,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
             run_id="unit-rehash-retarget",
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
     rendered = " ".join(engine.transaction.connection.statements)
@@ -486,20 +466,15 @@ def test_apply_refuses_params_not_derived_from_check_policy_even_after_rehash(
         )
     _assert_refusal_is_safe(admitted.value)
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="Check Policy") as applied:
-        apply_plan(
+        dry_run_plan(
             tampered,
             evaluation,
             report=report,
-            dry_run=True,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
     assert 't."status" IS NULL' not in " ".join(engine.transaction.connection.statements)
@@ -619,21 +594,17 @@ def test_apply_refuses_plan_and_evaluation_tampers(
     )
     admission = _admit(plan, evaluation, report)
     tampered_plan, tampered_evaluation = tamper(plan, evaluation)
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="received payload") as refused:
         apply_plan(
             tampered_plan,
             tampered_evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(refused.value)
     assert 't."status" IS NULL' not in " ".join(engine.transaction.connection.statements)
@@ -646,10 +617,6 @@ def test_apply_refuses_decision_link_and_expiry_tampers(
         ("fact_orders.total_amount.completeness", "quarantine_nulls")
     )
     admission = _admit(plan, evaluation, report)
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
 
     for tampered in (
@@ -663,11 +630,11 @@ def test_apply_refuses_decision_link_and_expiry_tampers(
             apply_plan(
                 plan,
                 evaluation,
-                tampered,
+                apply_admission=tampered,
                 report=report,
-                dry_run=False,
                 engine=engine,  # type: ignore[arg-type]
-                now=NOW,
+                clock=lambda: NOW,
+                resolver=_ParamsDerivedTargetResolver(),
             )
         _assert_refusal_is_safe(refused.value)
         assert 't."status" IS NULL' not in " ".join(engine.transaction.connection.statements)
@@ -684,22 +651,18 @@ def test_apply_refuses_rewritten_admission_id(
     tampered = admission.model_copy(update={"admission_id": forged_id})
     assert tampered.fingerprint == admission.fingerprint
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="received payload") as refused:
         apply_plan(
             plan,
             evaluation,
-            tampered,
+            apply_admission=tampered,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-forged-admission-id",
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(refused.value)
     rendered = " ".join(engine.transaction.connection.statements)
@@ -729,22 +692,18 @@ def test_admission_and_apply_refuse_rewritten_evaluation_id(
         )
     _assert_refusal_is_safe(admitted.value)
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="received payload") as applied:
         apply_plan(
             plan,
             tampered,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-forged-evaluation-id",
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
     assert engine.transaction.connection.statements == []
@@ -772,22 +731,18 @@ def test_admission_and_apply_refuse_rewritten_plan_id(
         )
     _assert_refusal_is_safe(admitted.value)
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _ParamsDerivedTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine()
     with pytest.raises(PermissionError, match="received payload") as applied:
         apply_plan(
             tampered,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-forged-plan-id",
+            resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(applied.value)
     assert engine.transaction.connection.statements == []
@@ -1045,22 +1000,18 @@ def test_apply_refuses_mutation_when_apply_connection_is_a_different_warehouse_e
     assert plan.warehouse_environment_id == "staging.example:5432/warehouse"
     assert admission.warehouse_environment_id == "staging.example:5432/warehouse"
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _MatchingTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine("postgresql+psycopg://dq:dq@prod.example:5432/warehouse")
     with pytest.raises(PermissionError, match="warehouse/environment") as refused:
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            dry_run=False,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-warehouse-mismatch",
+            resolver=_MatchingTargetResolver(),
         )
     _assert_refusal_is_safe(refused.value)
     assert engine.transaction.connection.statements == []
@@ -1088,21 +1039,17 @@ def test_compile_binds_warehouse_identity_from_target_resolver_when_unspecified(
     assert "s3cret" not in plan.warehouse_environment_id
     assert "reader" not in plan.warehouse_environment_id
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _MatchingTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine(dsn)
     result = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=NOW,
+        clock=lambda: NOW,
         run_id="unit-warehouse-resolver-bind",
+        resolver=_MatchingTargetResolver(),
     )
     assert result.steps
     assert engine.transaction.connection.statements
@@ -1142,10 +1089,6 @@ def test_apply_accepts_same_warehouse_environment_with_a_different_connection_ro
     assert plan.warehouse_environment_id == "localhost:5433/warehouse"
     assert admission.warehouse_environment_id == plan.warehouse_environment_id
 
-    monkeypatch.setattr(
-        "airflow_dq_agent.apply.executor.PostgresTargetSetResolver",
-        _MatchingTargetResolver,
-    )
     monkeypatch.setenv("TRACES_DIR", str(tmp_path))
     engine = _RecordingEngine(
         "postgresql+psycopg://apply_role:other-secret@localhost:5433/warehouse"
@@ -1153,12 +1096,12 @@ def test_apply_accepts_same_warehouse_environment_with_a_different_connection_ro
     result = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
-        dry_run=False,
         engine=engine,  # type: ignore[arg-type]
-        now=NOW,
+        clock=lambda: NOW,
         run_id="unit-warehouse-role",
+        resolver=_MatchingTargetResolver(),
     )
     assert result.steps
     assert engine.transaction.connection.statements
