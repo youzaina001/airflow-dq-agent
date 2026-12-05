@@ -4,6 +4,23 @@
 
 ### Changed
 
+- **Breaking:** Split `apply_plan` into `dry_run_plan` and `apply_plan` (both
+  exported from `airflow_dq_agent.apply`). Removed the `dry_run: bool` flag and
+  made `admission: ApplyAdmission` mandatory on `apply_plan`, so omitting an
+  Apply Admission now raises `TypeError` (and fails static type checking)
+  instead of a runtime `PermissionError`. `dry_run_plan` takes no `admission`,
+  `now`, `clock`, or `audit_sink`, returns `ApplyResult` with `dry_run=True`
+  and `admission_id=None`, always links its `dry_run` Audit Lineage event to
+  `evaluation.audit_event_id`, and refuses a mismatched Warehouse Environment
+  before connecting.
+- **Breaking:** Replaced `PostgresTargetSetResolver.lock_and_resolve` and
+  `PostgresTargetSetResolver.resolve_item` with one `recheck(connection, item)`
+  method (#48).
+- **Breaking:** Delegated `hitl.parse_approval_output` to
+  `validate_human_decision` so allow-list and approval-note refusals now raise
+  unified `Refusing Human Decision: ...` messages (replacing
+  `ApprovalOperator ...`), and updated `record_human_decision` to validate each
+  Human Decision once across both provider-output and `HumanDecision` inputs.
 - OpenCodeReview CI disables background self-updates so the pinned CLI
   stays at 1.12.11, and reports installation or execution errors as failed
   checks instead of masking them as successful reviews.
@@ -15,6 +32,19 @@
 
 ### Added
 
+- Pure, connection-free `AuthorizationGate` in
+  `airflow_dq_agent.planning.authorization` (`authorize_admission`,
+  `authorize_apply`, `authorize_dry_run`, and `AdmissionGrant`) preserving
+  per-mode multi-fault refusal precedence (#57).
+- Apply Admission transaction lifecycle in `airflow_dq_agent.planning.admission`:
+  `admitted_transaction`, `CommittedApplyRecord`, typed `AdmissionExpiredError`
+  (replacing string-matched expiry checks), and typed `AdmissionConsumedError`
+  (#49, #31).
+- Optional dependency injection parameters `resolver: TargetSetRechecker | None`
+  (`airflow_dq_agent.planning.targets`) and `audit_trail: LineageAppender | None`
+  (`airflow_dq_agent.traces`, satisfied by `AuditTrail`) on `dry_run_plan` and
+  `apply_plan`, keeping `audit_sink` on `apply_plan` for supplementary
+  post-commit JSONL export (#58).
 - OpenCodeReview (`ocr`) integration: project review rules in
   `.opencodereview/rule.json`, `make review*` targets, and an on-demand
   OpenRouter-backed PR workflow (manual `workflow_dispatch` with a model
@@ -31,6 +61,15 @@
 - Compose HITL crash/retry proof (`scripts/compose-hitl-crash-retry.sh`): a lost
   apply-task success after PostgreSQL commit recovers the original quarantine
   copy of invoices 102 and 104 without a second mutation.
+
+### Fixed
+
+- Recheck the clock after `SET LOCAL statement_timeout` and
+  `SET LOCAL lock_timeout` when arming admission deadlines so statements do not
+  start on an expired Apply Admission (#31).
+- Append the `dry_run` Audit Lineage event after commit and outside the
+  transaction error handler in `dry_run_plan` so a post-commit append fault
+  cannot emit a duplicate `apply_failed` event.
 
 ## 0.2.0 - 2026-09-06
 

@@ -52,6 +52,10 @@ _Avoid_: Fix, repair, source update
 An evaluated, sample-free Remediation Plan review recorded in Audit Lineage without a Human Decision or Apply Admission.
 _Avoid_: Approval, dry run, shadow skip
 
+**Verification Dry Run**:
+A `SERIALIZABLE READ ONLY` warehouse preview (`dry_run_plan`) of an evaluated Remediation Plan that verifies the Warehouse Environment before connecting, rechecks every Remediation Target Set against the warehouse, records a `dry_run` Audit Lineage event following the evaluation event, requires no Apply Admission, and performs no mutation. Distinct from Shadow Review, which stops after recording the sample-free approval review without running the executor.
+_Avoid_: Shadow Review, partial apply, test mutation
+
 **Apply Admission**:
 The durable authorization to execute one evaluated Remediation Plan against its Remediation Target Set once, after its whole-plan Human Decision. Retrying a committed Apply Admission returns the original committed result from Audit Lineage with the same identity and counts; this recovery is read-only, even after expiry. It cannot authorize a second mutation or a different plan or report. An unconsumed expired Apply Admission is refused.
 _Avoid_: Approval, permission
