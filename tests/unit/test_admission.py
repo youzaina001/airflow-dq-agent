@@ -1514,3 +1514,45 @@ def test_admitted_transaction_requires_clock_and_rejects_static_now_parameter() 
             now=now,  # type: ignore[call-arg]
         )
     assert engine.transactions == []
+
+
+def test_admitted_transaction_entry_expiry_propagates_recover_refusal_on_tampered_record() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.committed_row = ("run-orig", plan.plan_id, 5, 5, {"kind": "apply_succeeded"})
+    body_calls = 0
+    failures = 0
+    tamper_err = PermissionError(
+        "Refusing apply recovery: committed result does not bind the supplied payloads"
+    )
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def recover(_record: CommittedApplyRecord) -> str:
+        raise tamper_err
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with pytest.raises(PermissionError, match="does not bind the supplied payloads") as raised:
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=run,
+            recover=recover,
+            on_failure=on_failure,
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
+        )
+
+    assert raised.value is tamper_err
+    assert not isinstance(raised.value, AdmissionExpiredError)
+    assert body_calls == 0
+    assert failures == 0
+    assert len(engine.transactions) == 1
+    assert engine.transactions[0].connection.statements[0] == "SET TRANSACTION READ ONLY"

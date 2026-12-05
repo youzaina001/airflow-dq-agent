@@ -5,14 +5,18 @@
 ### Changed
 
 - **Breaking:** Split `apply_plan` into `dry_run_plan` and `apply_plan` (both
-  exported from `airflow_dq_agent.apply`). Removed the `dry_run: bool` flag and
-  made `admission: ApplyAdmission` mandatory on `apply_plan`, so omitting an
-  Apply Admission now raises `TypeError` (and fails static type checking)
-  instead of a runtime `PermissionError`. `dry_run_plan` takes no `admission`,
-  `now`, `clock`, or `audit_sink`, returns `ApplyResult` with `dry_run=True`
-  and `admission_id=None`, always links its `dry_run` Audit Lineage event to
-  `evaluation.audit_event_id`, and refuses a mismatched Warehouse Environment
-  before connecting.
+  exported from `airflow_dq_agent.apply`). Removed the `dry_run: bool` flag,
+  removed `now` in favor of `clock` on both `apply_plan` and
+  `admitted_transaction`, and made `apply_admission: ApplyAdmission` required and
+  keyword-only on `apply_plan`, so legacy PR3 positional
+  `apply_plan(plan, evaluation, admission, ...)` and `admission=...` preview
+  calls, omitted admissions, and static `now=...` timestamps now raise
+  `TypeError` (and fail static type checking) before connecting instead of
+  silently mutating under the removed `dry_run=True` default. `dry_run_plan`
+  takes no `apply_admission`, `admission`, `now`, `clock`, or `audit_sink`,
+  returns `ApplyResult` with `dry_run=True` and `admission_id=None`, always
+  links its `dry_run` Audit Lineage event to `evaluation.audit_event_id`, and
+  refuses a mismatched Warehouse Environment before connecting.
 - **Breaking:** Replaced `PostgresTargetSetResolver.lock_and_resolve` and
   `PostgresTargetSetResolver.resolve_item` with one `recheck(connection, item)`
   method (#48).
@@ -65,7 +69,10 @@
 ### Fixed
 
 - Recheck the clock after `SET LOCAL statement_timeout` and
-  `SET LOCAL lock_timeout` when arming admission deadlines so statements do not
+  `SET LOCAL lock_timeout` when arming admission deadlines before each mutation
+  statement and `dq.record_apply_result` (with payload hashes and JSON
+  serialized before arming), and accept `clock` rather than a static `now`
+  timestamp on `apply_plan` and `admitted_transaction` so statements do not
   start on an expired Apply Admission (#31).
 - Append the `dry_run` Audit Lineage event after commit and outside the
   transaction error handler in `dry_run_plan` so a post-commit append fault

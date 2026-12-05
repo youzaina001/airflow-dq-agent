@@ -736,7 +736,8 @@ def test_unknown_committed_result_fails_closed_without_apply_failed() -> None:
     assert "apply_failed" not in kinds
 
 
-def test_recovery_refuses_a_tampered_committed_binding() -> None:
+@pytest.mark.parametrize("expired_retry", [False, True])
+def test_recovery_refuses_a_tampered_committed_binding(expired_retry: bool) -> None:
     now = datetime(2026, 8, 30, tzinfo=UTC)
     plan, evaluation, admission, report = _approved_quarantine_plan(now)
     engine = _RecoveryEngine()
@@ -765,25 +766,31 @@ def test_recovery_refuses_a_tampered_committed_binding() -> None:
     assert isinstance(body, dict)
     body["plan_fingerprint"] = "forged-fingerprint"
     inserts_after_first = len(engine.mutation_sqls())
+    retry_time = admission.expires_at + timedelta(seconds=1) if expired_retry else now
 
-    with pytest.raises(PermissionError, match="does not bind the supplied payloads"):
+    with pytest.raises(PermissionError, match="does not bind the supplied payloads") as raised:
         apply_plan(
             plan,
             evaluation,
             apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            clock=lambda: now,
+            clock=lambda: retry_time,
             run_id="unit-tamper-second",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
             audit_trail=_RecordingTrail(lineage),
         )
 
+    assert not isinstance(raised.value, AdmissionExpiredError)
     assert len(engine.mutation_sqls()) == inserts_after_first
     assert first.audit_event_id
     kinds = [getattr(event, "kind", None) for event in sink + lineage]  # type: ignore[operator]
     assert "apply_failed" not in kinds
+    if expired_retry:
+        retry_statements = engine.transactions[-1].connection.statements
+        assert retry_statements[0] == "SET TRANSACTION READ ONLY"
+        assert not any("SERIALIZABLE" in sql for sql in retry_statements)
 
 
 def test_integrity_error_loser_recovers_the_committed_result() -> None:
@@ -1854,3 +1861,51 @@ def test_recovered_apply_skips_supplementary_jsonl_export() -> None:
 
     assert recovered.run_id == "unit-recover-no-export-first"
     assert recovery_sink == []
+
+
+def test_record_apply_result_params_are_assembled_before_final_deadline_arm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import airflow_dq_agent.apply.executor as executor_module
+
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    real_fingerprint = executor_module.canonical_fingerprint
+    real_dumps = executor_module.json.dumps
+    fingerprint_arm_counts: list[int] = []
+    json_dumps_arm_counts: list[int] = []
+
+    def _current_arm_count() -> int:
+        return sum(1 for sql, _ in engine.transaction.connection.calls if "lock_timeout" in sql)
+
+    def _spy_fingerprint(payload: object) -> str:
+        fingerprint_arm_counts.append(_current_arm_count())
+        return real_fingerprint(payload)
+
+    def _spy_dumps(*args: object, **kwargs: object) -> str:
+        json_dumps_arm_counts.append(_current_arm_count())
+        return real_dumps(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(executor_module, "canonical_fingerprint", _spy_fingerprint)
+    monkeypatch.setattr(executor_module.json, "dumps", _spy_dumps)
+
+    apply_plan(
+        plan,
+        evaluation,
+        apply_admission=admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        clock=lambda: now,
+        run_id="unit-prearm-record",
+        audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+
+    final_arm_count = _current_arm_count()
+    assert final_arm_count >= 3
+    assert fingerprint_arm_counts
+    assert json_dumps_arm_counts
+    assert max(fingerprint_arm_counts) < final_arm_count
+    assert max(json_dumps_arm_counts) < final_arm_count

@@ -226,14 +226,14 @@ def _result_fingerprint(
     )
 
 
-def _record_apply_result(
-    connection: Connection,
+def _record_apply_result_params(
     *,
     event: AuditEvent,
     result: ApplyResult,
     plan: RemediationPlan,
     admission: ApplyAdmission,
-) -> None:
+) -> dict[str, object]:
+    """Assemble `dq.record_apply_result` SQL parameters before arming the final deadline."""
     target_count = sum(
         item.target_set.count for item in plan.items if isinstance(item, ExecutablePlanItem)
     )
@@ -241,28 +241,34 @@ def _record_apply_result(
         [item.target_set.fingerprint for item in plan.items if isinstance(item, ExecutablePlanItem)]
     )
     rowcounts = [step.rowcount for step in result.steps if step.rowcount is not None]
+    return {
+        "event_id": event.event_id,
+        "kind": event.kind,
+        "body": json.dumps(event.model_dump(mode="json"), sort_keys=True, separators=(",", ":")),
+        "run_id": result.run_id,
+        "plan_id": plan.plan_id,
+        "admission_id": admission.admission_id,
+        "item_id": "whole-plan",
+        "action_id": "whole_plan",
+        "table_name": "multiple",
+        "target_count": target_count,
+        "target_fingerprint": target_fingerprint,
+        "rowcount": sum(rowcounts) if rowcounts else None,
+    }
+
+
+def _record_apply_result(
+    connection: Connection,
+    *,
+    params: dict[str, object],
+) -> None:
     connection.execute(
         text(
             "SELECT dq.record_apply_result("
             ":event_id, :kind, CAST(:body AS jsonb), :run_id, :plan_id, :admission_id, "
             ":item_id, :action_id, :table_name, :target_count, :target_fingerprint, :rowcount)"
         ),
-        {
-            "event_id": event.event_id,
-            "kind": event.kind,
-            "body": json.dumps(
-                event.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-            ),
-            "run_id": result.run_id,
-            "plan_id": plan.plan_id,
-            "admission_id": admission.admission_id,
-            "item_id": "whole-plan",
-            "action_id": "whole_plan",
-            "table_name": "multiple",
-            "target_count": target_count,
-            "target_fingerprint": target_fingerprint,
-            "rowcount": sum(rowcounts) if rowcounts else None,
-        },
+        params,
     )
 
 
@@ -488,15 +494,15 @@ def apply_plan(
             apply_steps=_step_evidence(result.steps),
         )
         result.audit_event_id = event.event_id
+        record_params = _record_apply_result_params(
+            event=event,
+            result=result,
+            plan=plan,
+            admission=apply_admission,
+        )
         arm_deadline()
         try:
-            _record_apply_result(
-                connection,
-                event=event,
-                result=result,
-                plan=plan,
-                admission=apply_admission,
-            )
+            _record_apply_result(connection, params=record_params)
         except IntegrityError as exc:
             raise AdmissionConsumedError(
                 "Refusing apply: apply admission has already been consumed"
