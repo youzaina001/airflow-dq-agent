@@ -429,6 +429,8 @@ stage.
 
 ## Runtime verification
 
+See the pinned candidate, CI commands, and artifacts in the [Release evidence checklist](docs/release-evidence.md).
+
 `make compose-smoke` builds the pinned Airflow 3.4.0/Python 3.12 image, starts Compose
 in stub/shadow mode, seeds the warehouse, runs `dq_daily`, and verifies persisted lineage
 and zero quarantine rows.
