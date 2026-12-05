@@ -586,6 +586,8 @@ class _RecoveryConnection:
                 {"rowcount": 1, "scalar": lambda self: None, "first": lambda self: None},
             )()
         if admission_id is not None and "committed_apply_result" in sql:
+            if self._engine.lookup_error is not None:
+                raise self._engine.lookup_error
             row = self._engine.committed.get(admission_id)
 
             class _CommittedResult:
@@ -601,6 +603,10 @@ class _RecoveryConnection:
                     )
 
             return _CommittedResult()
+        if self._engine.mutation_error is not None and sql.lstrip().upper().startswith(
+            ("INSERT", "UPDATE", "DELETE")
+        ):
+            raise self._engine.mutation_error
         return type(
             "Result",
             (),
@@ -626,6 +632,8 @@ class _RecoveryEngine:
         self.committed: dict[str, dict[str, object]] = {}
         self.fail_record_for: set[str] = set()
         self.fail_record_serialization_for: set[str] = set()
+        self.lookup_error: Exception | None = None
+        self.mutation_error: Exception | None = None
         self.transactions: list[_RecoveryTransaction] = []
 
     def begin(self) -> _RecoveryTransaction:
@@ -1506,3 +1514,216 @@ def test_dry_run_refuses_more_than_one_warehouse_source_before_connecting() -> N
             engine=_RecordingEngine(dsn),  # type: ignore[arg-type]
             dsn=dsn,
         )
+
+
+def test_entry_expiry_swallows_a_failing_recovery_lookup_and_refuses(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    engine.lookup_error = RuntimeError("recovery lookup unavailable")
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with (
+        caplog.at_level(logging.WARNING, logger="airflow_dq_agent"),
+        pytest.raises(AdmissionExpiredError, match="apply admission has expired"),
+    ):
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            now=admission.expires_at + timedelta(seconds=1),
+            run_id="unit-entry-expiry-lookup-error",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert "expired-admission recovery lookup failed" in caplog.text
+    assert any("committed_apply_result" in sql for sql in engine.all_sqls())
+    assert engine.mutation_sqls() == []
+    assert not any("record_apply_result" in sql for sql in engine.all_sqls())
+    assert lineage == []
+    assert sink == []
+
+
+@pytest.mark.parametrize("trigger", ["precheck", "record_integrity_error"])
+def test_consumed_recovery_propagates_a_failing_lookup_without_apply_failed(
+    trigger: str,
+) -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    if trigger == "precheck":
+        engine.consumed.add(admission.admission_id)
+    else:
+        engine.fail_record_for.add(admission.admission_id)
+    lookup_boom = RuntimeError("recovery lookup unavailable")
+    engine.lookup_error = lookup_boom
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(RuntimeError, match="recovery lookup unavailable") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            run_id=f"unit-consumed-lookup-error-{trigger}",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value is lookup_boom
+    if trigger == "precheck":
+        assert engine.mutation_sqls() == []
+    assert lineage == []
+    assert sink == []
+
+
+@pytest.mark.parametrize("trigger", ["serialization_failure", "in_transaction_expiry"])
+def test_serialization_or_in_transaction_expiry_propagates_a_failing_lookup_without_apply_failed(
+    trigger: str,
+) -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    lookup_boom = RuntimeError("recovery lookup unavailable")
+    engine.lookup_error = lookup_boom
+    clock = None
+    if trigger == "serialization_failure":
+        engine.fail_record_serialization_for.add(admission.admission_id)
+    else:
+        expired_at = admission.expires_at + timedelta(seconds=1)
+        reads = {"count": 0}
+
+        def _expire_in_txn() -> datetime:
+            reads["count"] += 1
+            return now if reads["count"] == 1 else expired_at
+
+        clock = _expire_in_txn
+
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(RuntimeError, match="recovery lookup unavailable") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            clock=clock,
+            run_id=f"unit-{trigger}-lookup-error",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value is lookup_boom
+    assert lineage == []
+    assert sink == []
+
+
+def test_in_transaction_expiry_without_committed_result_reraises_without_apply_failed() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    expired_at = admission.expires_at + timedelta(seconds=1)
+    reads = {"count": 0}
+
+    def clock() -> datetime:
+        reads["count"] += 1
+        return now if reads["count"] == 1 else expired_at
+
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired") as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            clock=clock,
+            run_id="unit-in-txn-expiry-no-row",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value.__cause__ is None
+    assert any("committed_apply_result" in sql for sql in engine.all_sqls())
+    assert engine.mutation_sqls() == []
+    assert lineage == []
+    assert sink == []
+
+
+def test_mutation_integrity_error_is_not_treated_as_consumption_and_emits_apply_failed() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    mutation_boom = IntegrityError(
+        "INSERT INTO dq.quarantine_rows ...",
+        {},
+        Exception("check constraint failed"),
+    )
+    engine.mutation_error = mutation_boom
+    engine.lookup_error = AssertionError("recovery lookup must not run for a mutation error")
+    sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            sink.append(event)
+
+    lineage: list[object] = []
+
+    with pytest.raises(IntegrityError) as raised:
+        apply_plan(
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=engine,  # type: ignore[arg-type]
+            now=now,
+            run_id="unit-mutation-integrity-error",
+            audit_sink=_ListSink(),
+            resolver=_MatchingTargetResolver(),
+            audit_trail=_RecordingTrail(lineage),
+        )
+
+    assert raised.value is mutation_boom
+    assert not any("committed_apply_result" in sql for sql in engine.all_sqls())
+    assert not any("record_apply_result" in sql for sql in engine.all_sqls())
+    assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
+    assert sink == []
