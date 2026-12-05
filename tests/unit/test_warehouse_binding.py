@@ -16,7 +16,7 @@ from airflow_dq_agent.agent.runner import (
     get_observed_schema,
     sample_failing_rows,
 )
-from airflow_dq_agent.apply.executor import apply_plan
+from airflow_dq_agent.apply.executor import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.models import (
     AuditEvent,
     CandidateAction,
@@ -307,6 +307,99 @@ def test_apply_plan_refuses_mismatched_environment_before_connecting() -> None:
 
     assert other.begin_calls == 0
     assert "warehouse_environment_id" not in inspect.signature(apply_plan).parameters
+
+
+@pytest.mark.parametrize("source", ["binding", "engine"])
+def test_dry_run_plan_refuses_mismatched_environment_before_connecting(source: str) -> None:
+    plan, evaluation, _admission, report = _approved_quarantine_plan(NOW)
+    evaluation = evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"})
+    assert plan.warehouse_environment_id == "localhost:5433/warehouse"
+    other = _BeginTrackingEngine("postgresql+psycopg://dq:dq@other-host:5432/warehouse")
+    events: list[object] = []
+
+    class _RecordingTrail:
+        def append(self, event: object) -> None:
+            events.append(event)
+
+    kwargs: dict[str, Any] = {
+        "report": report,
+        "run_id": f"unit-dry-run-binding-mismatch-{source}",
+        "audit_trail": _RecordingTrail(),
+    }
+    if source == "binding":
+        kwargs["binding"] = WarehouseBinding(other)  # type: ignore[arg-type]
+    else:
+        kwargs["engine"] = other
+
+    with pytest.raises(
+        PermissionError,
+        match="Refusing dry run: dry run connection is a different warehouse/environment",
+    ):
+        dry_run_plan(plan, evaluation, **kwargs)
+
+    assert other.begin_calls == 0
+    assert events == []
+    assert "warehouse_environment_id" not in inspect.signature(dry_run_plan).parameters
+
+
+def test_dry_run_plan_accepts_matching_environment() -> None:
+    plan, evaluation, _admission, report = _approved_quarantine_plan(NOW)
+    evaluation = evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"})
+    assert plan.warehouse_environment_id == "localhost:5433/warehouse"
+    events: list[object] = []
+
+    class _MatchingConnection:
+        def __init__(self) -> None:
+            self.statements: list[str] = []
+
+        def execute(self, statement: object) -> None:
+            self.statements.append(str(statement))
+
+    class _MatchingTransaction:
+        def __init__(self) -> None:
+            self.connection = _MatchingConnection()
+
+        def __enter__(self) -> _MatchingConnection:
+            return self.connection
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    class _MatchingEngine:
+        def __init__(self, dsn: str) -> None:
+            self.url = make_url(dsn)
+            self.begin_calls = 0
+            self.transaction = _MatchingTransaction()
+
+        def begin(self) -> _MatchingTransaction:
+            self.begin_calls += 1
+            return self.transaction
+
+    class _MatchingRechecker:
+        def recheck(self, _: object, item: object) -> TargetSet:
+            return item.target_set  # type: ignore[union-attr]
+
+    class _RecordingTrail:
+        def append(self, event: object) -> None:
+            events.append(event)
+
+    engine = _MatchingEngine("postgresql+psycopg://dq:dq@localhost:5433/warehouse")
+
+    result = dry_run_plan(
+        plan,
+        evaluation,
+        report=report,
+        binding=WarehouseBinding(engine),  # type: ignore[arg-type]
+        run_id="unit-dry-run-binding-match",
+        resolver=_MatchingRechecker(),
+        audit_trail=_RecordingTrail(),
+    )
+
+    assert engine.begin_calls == 1
+    assert result.dry_run is True
+    assert result.plan_id == plan.plan_id
+    assert len(result.steps) == 1
+    assert [getattr(event, "kind", None) for event in events] == ["dry_run"]
 
 
 def test_apply_plan_refuses_more_than_one_warehouse_source() -> None:

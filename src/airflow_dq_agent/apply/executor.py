@@ -105,16 +105,19 @@ def _resolve_binding(
     return WarehouseBinding(make_engine(dsn or get_settings().apply_dsn))
 
 
-def _require_apply_warehouse_environment(
+def _require_warehouse_environment(
     plan: RemediationPlan,
-    admission: ApplyAdmission,
     *,
     binding: WarehouseBinding,
+    refusing: str,
+    admission: ApplyAdmission | None = None,
 ) -> None:
-    applied = binding.environment_id
-    if applied != plan.warehouse_environment_id or applied != admission.warehouse_environment_id:
+    connected = binding.environment_id
+    if connected != plan.warehouse_environment_id or (
+        admission is not None and connected != admission.warehouse_environment_id
+    ):
         raise PermissionError(
-            "Refusing apply: apply connection is a different warehouse/environment"
+            f"Refusing {refusing}: {refusing} connection is a different warehouse/environment"
         )
 
 
@@ -353,6 +356,7 @@ def dry_run_plan(
     _require_one_warehouse_source("dry_run_plan", binding=binding, engine=engine, dsn=dsn)
     authorize_dry_run(plan, evaluation, report=report)
     resolved_binding = _resolve_binding(binding=binding, engine=engine, dsn=dsn)
+    _require_warehouse_environment(plan, binding=resolved_binding, refusing="dry run")
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
     target_resolver: TargetSetRechecker = (
@@ -434,7 +438,9 @@ def apply_plan(
     _require_one_warehouse_source("apply_plan", binding=binding, engine=engine, dsn=dsn)
     authorize_apply(plan, evaluation, admission, report=report)
     resolved_binding = _resolve_binding(binding=binding, engine=engine, dsn=dsn)
-    _require_apply_warehouse_environment(plan, admission, binding=resolved_binding)
+    _require_warehouse_environment(
+        plan, admission=admission, binding=resolved_binding, refusing="apply"
+    )
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
     target_resolver: TargetSetRechecker = (
