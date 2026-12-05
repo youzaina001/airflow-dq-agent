@@ -23,7 +23,7 @@
     <p>Quality Evidence is a reference to a specific failed check in one quality suite report. A Candidate Proposal may request remediations, but it has no authority until compilation produces a Remediation Plan. Check Policy remains the reviewed law for what may be compiled.</p>
     <p>A CLI Shadow Review records an evaluated, sample-free Remediation Plan in PostgreSQL Audit Lineage. It does not take a Human Decision and it does not create an Apply Admission. Apply in this release is Quarantine only: a copy of the authorized Remediation Target Set, not a repair of source rows.</p>
     <div class="note">
-      <p>This release does not claim a Neon project or the Pages site is already deployed. Creating the Cloudflare Pages project and attaching it to <code>master</code> is a dashboard action and has not been done. These pages are the static source that Cloudflare Pages would publish from the existing <code>master</code> branch. The branch is not renamed.</p>
+      <p>Cloudflare Pages publishes this site from the <code>site</code> directory on <code>master</code>. See the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/docs/adr/0004-select-neon-and-cloudflare-pages.md">hosting decision</a> for site and database ownership.</p>
     </div>
   </main>
   <footer>
