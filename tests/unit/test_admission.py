@@ -1,10 +1,16 @@
+import ast
+import inspect
+import json
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from airflow_dq_agent.apply import apply_plan
 from airflow_dq_agent.contracts import (
+    ApplyAdmission,
     AuditEvent,
     CandidateAction,
     DecisionBinding,
@@ -21,8 +27,15 @@ from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.hitl import record_human_decision
+from airflow_dq_agent.planning import admission as admission_module
 from airflow_dq_agent.planning import compile_remediation_plan, current_policy_fingerprint
-from airflow_dq_agent.planning.admission import create_apply_admission
+from airflow_dq_agent.planning.admission import (
+    AdmissionConsumedError,
+    AdmissionExpiredError,
+    CommittedApplyRecord,
+    admitted_transaction,
+    create_apply_admission,
+)
 from airflow_dq_agent.planning.authorization import _refuse_conflicting_plan_items
 from airflow_dq_agent.planning.integrity import plan_payload_fingerprint
 from airflow_dq_agent.planning.review import build_approval_review
@@ -781,3 +794,700 @@ def test_shared_quality_evidence_is_refused_before_apply_admission() -> None:
         )
     _assert_refusal_is_safe(refused.value)
     assert "duplicate executable" not in str(refused.value)
+
+
+class _LifecycleConnection:
+    """Recording fake connection for admitted_transaction tests (no warehouse DML)."""
+
+    def __init__(self, engine: "_LifecycleEngine") -> None:
+        self._engine = engine
+        self.calls: list[tuple[str, dict[str, object] | None]] = []
+        self.statements: list[str] = []
+
+    def execute(self, statement: object, params: dict[str, object] | None = None) -> object:
+        sql = str(statement)
+        self.calls.append((sql, params))
+        self.statements.append(sql)
+        self._engine.trace.append(f"sql:{sql}")
+        if "admission_consumed" in sql:
+            consumed = self._engine.consumed
+
+            class _ConsumedResult:
+                def scalar(self) -> bool:
+                    return consumed
+
+            return _ConsumedResult()
+        if "committed_apply_result" in sql:
+            if self._engine.lookup_error is not None:
+                raise self._engine.lookup_error
+            row = self._engine.committed_row
+
+            class _CommittedResult:
+                def first(self) -> tuple[object, ...] | None:
+                    return row
+
+            return _CommittedResult()
+        return type("Result", (), {"scalar": lambda self: None, "first": lambda self: None})()
+
+
+class _LifecycleTransaction:
+    def __init__(
+        self,
+        engine: "_LifecycleEngine",
+        *,
+        commit_error: Exception | None = None,
+    ) -> None:
+        self._engine = engine
+        self._commit_error = commit_error
+        self.connection = _LifecycleConnection(engine)
+        self.committed = False
+        self.rolled_back = False
+
+    def __enter__(self) -> _LifecycleConnection:
+        self._engine.trace.append("tx:begin")
+        return self.connection
+
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> None:
+        if exc_type is None:
+            if self._commit_error is not None:
+                self.rolled_back = True
+                self._engine.trace.append("tx:commit_error")
+                raise self._commit_error
+            self.committed = True
+            self._engine.trace.append("tx:commit")
+        else:
+            self.rolled_back = True
+            self._engine.trace.append("tx:rollback")
+
+
+class _LifecycleEngine:
+    def __init__(self) -> None:
+        self.consumed = False
+        self.committed_row: tuple[object, object, object, object, object] | None = None
+        self.lookup_error: Exception | None = None
+        self.next_commit_error: Exception | None = None
+        self.transactions: list[_LifecycleTransaction] = []
+        self.trace: list[str] = []
+
+    def begin(self) -> _LifecycleTransaction:
+        commit_error = self.next_commit_error
+        self.next_commit_error = None
+        tx = _LifecycleTransaction(self, commit_error=commit_error)
+        self.transactions.append(tx)
+        return tx
+
+
+def _issued_admission(
+    now: datetime, *, ttl: timedelta = timedelta(hours=1)
+) -> tuple[RemediationPlan, ApplyAdmission]:
+    plan, evaluation, report = _evaluated_plan()
+    decision, repository = _bound_approval(plan, evaluation, decided_at=now, ttl=ttl)
+    admission = create_apply_admission(
+        plan,
+        evaluation,
+        decision,
+        report=report,
+        now=now,
+        ttl=ttl,
+        audit_repository=repository,
+    )
+    return plan, admission
+
+
+def _serialization_commit_error() -> OperationalError:
+    orig = type("SerializationFailure", (Exception,), {"sqlstate": "40001"})(
+        "could not serialize access"
+    )
+    return OperationalError("COMMIT", {}, orig)
+
+
+def test_admitted_transaction_sets_serializable_once_arms_authorizes_checks_consume_and_commits() -> (
+    None
+):
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now, ttl=timedelta(seconds=60))
+    engine = _LifecycleEngine()
+    clock_reads: list[int] = []
+    recovered: list[CommittedApplyRecord] = []
+    failures: list[str] = []
+    sentinel = object()
+
+    def clock() -> datetime:
+        clock_reads.append(len(clock_reads) + 1)
+        return now
+
+    def authorize() -> None:
+        engine.trace.append("authorize")
+
+    def run(connection: object, arm_deadline: object) -> object:
+        assert connection is engine.transactions[0].connection
+        assert engine.transactions[0].committed is False
+        engine.trace.append("run:start")
+        arm_deadline()  # type: ignore[operator]
+        engine.trace.append("run:end")
+        return sentinel
+
+    outcome = admitted_transaction(
+        engine,  # type: ignore[arg-type]
+        admission,
+        authorize=authorize,
+        run=run,
+        recover=lambda record: (recovered.append(record), object())[1],
+        on_failure=lambda: failures.append("failed"),
+        clock=clock,
+    )
+
+    assert outcome is sentinel
+    assert len(engine.transactions) == 1
+    tx = engine.transactions[0]
+    assert tx.committed is True
+    assert tx.rolled_back is False
+    assert tx.connection.statements == [
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET LOCAL statement_timeout = 60000",
+        "SET LOCAL lock_timeout = 60000",
+        "SELECT dq.admission_consumed(:admission_id)",
+        "SET LOCAL statement_timeout = 60000",
+        "SET LOCAL lock_timeout = 60000",
+    ]
+    assert tx.connection.statements.count("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE") == 1
+    assert tx.connection.calls[3][1] == {"admission_id": admission.admission_id}
+    assert engine.trace == [
+        "tx:begin",
+        "sql:SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "sql:SET LOCAL statement_timeout = 60000",
+        "sql:SET LOCAL lock_timeout = 60000",
+        "authorize",
+        "sql:SELECT dq.admission_consumed(:admission_id)",
+        "run:start",
+        "sql:SET LOCAL statement_timeout = 60000",
+        "sql:SET LOCAL lock_timeout = 60000",
+        "run:end",
+        "tx:commit",
+    ]
+    assert len(clock_reads) == 5
+    assert recovered == []
+    assert failures == []
+
+
+def test_admitted_transaction_rechecks_clock_after_setting_lock_timeout() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now, ttl=timedelta(seconds=60))
+    expired_at = admission.expires_at + timedelta(seconds=1)
+    engine = _LifecycleEngine()
+    authorize_calls = 0
+    body_calls = 0
+    failures = 0
+
+    def clock() -> datetime:
+        if engine.transactions and any(
+            "lock_timeout" in sql for sql in engine.transactions[0].connection.statements
+        ):
+            return expired_at
+        return now
+
+    def authorize() -> None:
+        nonlocal authorize_calls
+        authorize_calls += 1
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired") as raised:
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=authorize,
+            run=run,
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            clock=clock,
+        )
+
+    assert raised.value.__cause__ is None
+    assert authorize_calls == 0
+    assert body_calls == 0
+    assert failures == 0
+    assert len(engine.transactions) == 2
+    first_tx, lookup_tx = engine.transactions
+    assert first_tx.rolled_back is True
+    assert first_tx.committed is False
+    assert first_tx.connection.statements == [
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET LOCAL statement_timeout = 60000",
+        "SET LOCAL lock_timeout = 60000",
+    ]
+    assert lookup_tx.connection.statements[0] == "SET TRANSACTION READ ONLY"
+    assert "committed_apply_result" in lookup_tx.connection.statements[1]
+
+
+def test_admitted_transaction_consumed_precheck_runs_no_body_and_recovers() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.consumed = True
+    engine.committed_row = (
+        "run-original",
+        plan.plan_id,
+        5,
+        3,
+        json.dumps({"kind": "apply_succeeded", "event_id": "evt-1"}),
+    )
+    body_calls = 0
+    failures = 0
+    seen_records: list[CommittedApplyRecord] = []
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def recover(record: CommittedApplyRecord) -> str:
+        seen_records.append(record)
+        return "recovered"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    outcome = admitted_transaction(
+        engine,  # type: ignore[arg-type]
+        admission,
+        authorize=lambda: None,
+        run=run,
+        recover=recover,
+        on_failure=on_failure,
+        now=now,
+    )
+
+    assert outcome == "recovered"
+    assert body_calls == 0
+    assert failures == 0
+    assert len(engine.transactions) == 2
+    assert engine.transactions[0].rolled_back is True
+    assert engine.transactions[1].connection.statements[0] == "SET TRANSACTION READ ONLY"
+    assert engine.transactions[1].connection.calls[1][1] == {"admission_id": admission.admission_id}
+    assert seen_records == [
+        CommittedApplyRecord(
+            run_id="run-original",
+            plan_id=plan.plan_id,
+            target_count=5,
+            rowcount=3,
+            event_body={"kind": "apply_succeeded", "event_id": "evt-1"},
+        )
+    ]
+
+
+def test_admitted_transaction_body_consumed_error_recovers_in_fresh_read_only_transaction() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.committed_row = ("run-winner", plan.plan_id, 5, 5, {"kind": "apply_succeeded"})
+    seen_records: list[CommittedApplyRecord] = []
+    failures = 0
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        raise AdmissionConsumedError("Refusing apply: apply admission has already been consumed")
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    outcome = admitted_transaction(
+        engine,  # type: ignore[arg-type]
+        admission,
+        authorize=lambda: None,
+        run=run,
+        recover=lambda record: (seen_records.append(record), "recovered")[1],
+        on_failure=on_failure,
+        now=now,
+    )
+
+    assert outcome == "recovered"
+    assert failures == 0
+    assert len(engine.transactions) == 2
+    assert engine.transactions[0].rolled_back is True
+    assert engine.transactions[1].committed is True
+    assert engine.transactions[1].connection.statements[0] == "SET TRANSACTION READ ONLY"
+    assert seen_records == [
+        CommittedApplyRecord(
+            run_id="run-winner",
+            plan_id=plan.plan_id,
+            target_count=5,
+            rowcount=5,
+            event_body={"kind": "apply_succeeded"},
+        )
+    ]
+
+
+def test_admitted_transaction_entry_expiry_recovers_read_only_without_opening_write_txn() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.committed_row = ("run-orig", plan.plan_id, 5, 5, {"kind": "apply_succeeded"})
+    authorize_calls = 0
+    body_calls = 0
+    failures = 0
+    seen_records: list[CommittedApplyRecord] = []
+
+    def authorize() -> None:
+        nonlocal authorize_calls
+        authorize_calls += 1
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    outcome = admitted_transaction(
+        engine,  # type: ignore[arg-type]
+        admission,
+        authorize=authorize,
+        run=run,
+        recover=lambda record: (seen_records.append(record), "recovered")[1],
+        on_failure=on_failure,
+        now=admission.expires_at + timedelta(seconds=1),
+    )
+
+    assert outcome == "recovered"
+    assert authorize_calls == 0
+    assert body_calls == 0
+    assert failures == 0
+    assert len(engine.transactions) == 1
+    assert engine.transactions[0].connection.statements[0] == "SET TRANSACTION READ ONLY"
+    assert not any(
+        "SERIALIZABLE" in sql or "admission_consumed" in sql
+        for sql in engine.transactions[0].connection.statements
+    )
+    assert len(seen_records) == 1
+    assert seen_records[0].run_id == "run-orig"
+
+
+def test_admitted_transaction_entry_expiry_without_row_raises_expired_error() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    body_calls = 0
+    failures = 0
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with pytest.raises(AdmissionExpiredError, match="apply admission has expired"):
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=run,
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            now=admission.expires_at + timedelta(seconds=1),
+        )
+
+    assert body_calls == 0
+    assert failures == 0
+    assert len(engine.transactions) == 1
+    assert engine.transactions[0].connection.statements[0] == "SET TRANSACTION READ ONLY"
+
+
+def test_admitted_transaction_entry_expiry_swallows_lookup_error_and_logs_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.lookup_error = RuntimeError("warehouse unreachable")
+    body_calls = 0
+    failures = 0
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with (
+        caplog.at_level(logging.WARNING, logger="airflow_dq_agent.planning.admission"),
+        pytest.raises(AdmissionExpiredError, match="apply admission has expired"),
+    ):
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=run,
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            now=admission.expires_at + timedelta(seconds=1),
+        )
+
+    assert "expired-admission recovery lookup failed" in caplog.text
+    assert body_calls == 0
+    assert failures == 0
+
+
+def test_admitted_transaction_in_transaction_expiry_recovers_committed_record() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.committed_row = ("run-orig", plan.plan_id, 5, 5, {"kind": "apply_succeeded"})
+    expired_at = admission.expires_at + timedelta(seconds=1)
+    reads = {"n": 0}
+    body_calls = 0
+    failures = 0
+
+    def clock() -> datetime:
+        reads["n"] += 1
+        return now if reads["n"] == 1 else expired_at
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    outcome = admitted_transaction(
+        engine,  # type: ignore[arg-type]
+        admission,
+        authorize=lambda: None,
+        run=run,
+        recover=lambda record: f"recovered:{record.run_id}",
+        on_failure=on_failure,
+        clock=clock,
+    )
+
+    assert outcome == "recovered:run-orig"
+    assert body_calls == 0
+    assert failures == 0
+    assert len(engine.transactions) == 2
+    assert engine.transactions[0].rolled_back is True
+    assert engine.transactions[1].connection.statements[0] == "SET TRANSACTION READ ONLY"
+
+
+def test_admitted_transaction_commit_serialization_failure_recovers_or_reports_unknown() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    plan, admission = _issued_admission(now)
+
+    # With committed row: recovers cleanly.
+    engine_with_row = _LifecycleEngine()
+    engine_with_row.next_commit_error = _serialization_commit_error()
+    engine_with_row.committed_row = ("run-winner", plan.plan_id, 5, 5, {"kind": "apply_succeeded"})
+    failures = 0
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    recovered = admitted_transaction(
+        engine_with_row,  # type: ignore[arg-type]
+        admission,
+        authorize=lambda: None,
+        run=lambda _conn, _arm: "fresh",
+        recover=lambda record: f"recovered:{record.run_id}",
+        on_failure=on_failure,
+        now=now,
+    )
+    assert recovered == "recovered:run-winner"
+    assert failures == 0
+    assert len(engine_with_row.transactions) == 2
+    assert engine_with_row.transactions[1].connection.statements[0] == "SET TRANSACTION READ ONLY"
+
+    # Without committed row: refuses with chained PermissionError and no on_failure.
+    engine_empty = _LifecycleEngine()
+    commit_err = _serialization_commit_error()
+    engine_empty.next_commit_error = commit_err
+
+    with pytest.raises(
+        PermissionError,
+        match="could not commit under concurrent access and its committed result could not be recovered",
+    ) as raised:
+        admitted_transaction(
+            engine_empty,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=lambda _conn, _arm: "fresh",
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            now=now,
+        )
+
+    assert raised.value.__cause__ is commit_err
+    assert failures == 0
+
+
+@pytest.mark.parametrize("source", ["precheck", "body"])
+def test_admitted_transaction_consumed_without_row_raises_chained_permission_error(
+    source: str,
+) -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    if source == "precheck":
+        engine.consumed = True
+    failures = 0
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        if source == "body":
+            raise AdmissionConsumedError("already consumed")
+        raise AssertionError("body must not run after consumed precheck")
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with pytest.raises(
+        PermissionError,
+        match="already been consumed and its committed result could not be recovered",
+    ) as raised:
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=run,
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            now=now,
+        )
+
+    assert isinstance(raised.value.__cause__, AdmissionConsumedError)
+    assert failures == 0
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    ["consumed_precheck", "consumed_body", "serialization_commit", "in_transaction_expiry"],
+)
+def test_admitted_transaction_propagates_lookup_error_for_in_transaction_triggers(
+    trigger: str,
+) -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    lookup_boom = RuntimeError("recovery read failed")
+    engine.lookup_error = lookup_boom
+    clock = None
+    failures = 0
+
+    if trigger == "consumed_precheck":
+        engine.consumed = True
+    elif trigger == "serialization_commit":
+        engine.next_commit_error = _serialization_commit_error()
+    elif trigger == "in_transaction_expiry":
+        expired_at = admission.expires_at + timedelta(seconds=1)
+        reads = {"n": 0}
+
+        def _expire_in_txn() -> datetime:
+            reads["n"] += 1
+            return now if reads["n"] == 1 else expired_at
+
+        clock = _expire_in_txn
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        if trigger == "consumed_body":
+            raise AdmissionConsumedError("already consumed")
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with pytest.raises(RuntimeError, match="recovery read failed") as raised:
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=run,
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            clock=clock,
+            now=now,
+        )
+
+    assert raised.value is lookup_boom
+    assert failures == 0
+
+
+@pytest.mark.parametrize(
+    ("where", "exc"),
+    [
+        ("authorize", PermissionError("Refusing apply: mismatched human decision")),
+        ("run", RuntimeError("mutation failed")),
+        ("run", PermissionError("Refusing apply: apply admission has expired")),
+    ],
+)
+def test_admitted_transaction_calls_on_failure_only_for_non_trigger_errors(
+    where: str,
+    exc: Exception,
+) -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+    engine.lookup_error = AssertionError("recovery lookup must not run for non-triggers")
+    body_calls = 0
+    failures = 0
+
+    def authorize() -> None:
+        if where == "authorize":
+            raise exc
+
+    def run(_connection: object, _arm_deadline: object) -> str:
+        nonlocal body_calls
+        body_calls += 1
+        if where == "run":
+            raise exc
+        return "fresh"
+
+    def on_failure() -> None:
+        nonlocal failures
+        failures += 1
+
+    with pytest.raises(type(exc)) as raised:
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=authorize,
+            run=run,
+            recover=lambda _record: "recovered",
+            on_failure=on_failure,
+            now=now,
+        )
+
+    assert raised.value is exc
+    assert failures == 1
+    assert len(engine.transactions) == 1
+    assert engine.transactions[0].rolled_back is True
+    if where == "authorize":
+        assert body_calls == 0
+
+
+def test_admission_module_does_not_import_apply() -> None:
+    tree = ast.parse(inspect.getsource(admission_module))
+    imported = {
+        alias.name if isinstance(node, ast.Import) else (node.module or "")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in (node.names if isinstance(node, ast.Import) else [None])
+    }
+    apply_imports = {name for name in imported if name.startswith("airflow_dq_agent.apply")}
+    assert apply_imports == set()

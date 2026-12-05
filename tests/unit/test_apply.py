@@ -11,11 +11,7 @@ from tests.settings_isolation import use_settings_without_dotenv
 
 import airflow_dq_agent.action_definitions as action_definitions
 from airflow_dq_agent.action_definitions import get_governed_action
-from airflow_dq_agent.apply.executor import (
-    _set_controlled_transaction_mode,
-    apply_plan,
-    dry_run_plan,
-)
+from airflow_dq_agent.apply.executor import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts.fingerprints import (
     canonical_fingerprint,
     report_payload_fingerprint,
@@ -1232,19 +1228,52 @@ def test_pre_commit_apply_failure_still_emits_apply_failed(
 
 
 def test_apply_uses_a_serializable_snapshot_before_target_locking() -> None:
-    connection = _RecordingConnection()
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _CommitTrackingEngine()
+    statements_before_recheck: list[str] = []
 
-    _set_controlled_transaction_mode(connection, dry_run=False)
+    class _SnapshotCheckingResolver:
+        def recheck(self, _: object, item: object) -> TargetSet:
+            statements_before_recheck.extend(
+                sql for sql, _params in engine.transaction.connection.calls
+            )
+            return item.target_set  # type: ignore[union-attr]
 
-    assert connection.statements == ["SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"]
+    apply_plan(
+        plan,
+        evaluation,
+        admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        now=now,
+        run_id="unit-serializable-apply",
+        audit_sink=_NoopAuditSink(),
+        resolver=_SnapshotCheckingResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+
+    all_statements = [sql for sql, _params in engine.transaction.connection.calls]
+    assert statements_before_recheck[0] == "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+    assert all_statements.count("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE") == 1
 
 
 def test_dry_run_uses_the_same_serializable_snapshot_and_read_only_authority() -> None:
-    connection = _RecordingConnection()
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, _admission, report = _approved_quarantine_plan(now)
+    engine = _RecordingEngine()
 
-    _set_controlled_transaction_mode(connection, dry_run=True)
+    dry_run_plan(
+        plan,
+        evaluation.model_copy(update={"audit_event_id": "evaluation-event-1"}),
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        run_id="unit-serializable-dry-run",
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
 
-    assert connection.statements == [
+    assert engine.transaction.connection.statements == [
         "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         "SET TRANSACTION READ ONLY",
     ]
@@ -1727,3 +1756,42 @@ def test_mutation_integrity_error_is_not_treated_as_consumption_and_emits_apply_
     assert not any("record_apply_result" in sql for sql in engine.all_sqls())
     assert [getattr(event, "kind", None) for event in lineage] == ["apply_failed"]
     assert sink == []
+
+
+def test_recovered_apply_skips_supplementary_jsonl_export() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+    engine = _RecoveryEngine()
+    apply_plan(
+        plan,
+        evaluation,
+        admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        now=now,
+        run_id="unit-recover-no-export-first",
+        audit_sink=_NoopAuditSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+    recovery_sink: list[object] = []
+
+    class _ListSink:
+        def append(self, event: object) -> None:
+            recovery_sink.append(event)
+
+    recovered = apply_plan(
+        plan,
+        evaluation,
+        admission,
+        report=report,
+        engine=engine,  # type: ignore[arg-type]
+        now=now,
+        run_id="unit-recover-no-export-second",
+        audit_sink=_ListSink(),
+        resolver=_MatchingTargetResolver(),
+        audit_trail=_RecordingTrail([]),
+    )
+
+    assert recovered.run_id == "unit-recover-no-export-first"
+    assert recovery_sink == []
