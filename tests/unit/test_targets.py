@@ -362,3 +362,76 @@ def test_postgres_target_resolver_noop_actions_return_zero_without_sql() -> None
         assert captured == []
     finally:
         engine.dispose()
+
+
+def test_postgres_target_resolver_resolve_with_keys_matches_resolve_and_enforces_cap() -> None:
+    engine, captured = _sqlite_orders_engine()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO warehouse.fact_orders VALUES "
+                    "(1, 1, '2025-01-01', 'paid', NULL, 'USD'), "
+                    "(2, 1, '2025-01-01', 'paid', NULL, 'USD'), "
+                    "(3, 1, '2025-01-01', 'paid', 12.5, 'USD')"
+                )
+            )
+        resolver = PostgresTargetSetResolver(engine=engine, max_target_rows=2)
+
+        captured.clear()
+        target_set, keys = resolver.resolve_with_keys(
+            report_run_id="run-1",
+            check_id="fact_orders.total_amount.completeness",
+            action_id="quarantine_nulls",
+            table="fact_orders",
+            params={"column": "total_amount", "pk_column": "order_id"},
+        )
+        assert len(captured) == 1
+        assert keys == frozenset({(1,), (2,)})
+        assert target_set == resolver.resolve(
+            report_run_id="run-1",
+            check_id="fact_orders.total_amount.completeness",
+            action_id="quarantine_nulls",
+            table="fact_orders",
+            params={"column": "total_amount", "pk_column": "order_id"},
+        )
+
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO warehouse.fact_orders VALUES "
+                    "(4, 1, '2025-01-01', 'paid', NULL, 'USD')"
+                )
+            )
+        with pytest.raises(TargetSetLimitExceededError, match="exceeded safety cap of 2 rows"):
+            resolver.resolve_with_keys(
+                report_run_id="run-2",
+                check_id="fact_orders.total_amount.completeness",
+                action_id="quarantine_nulls",
+                table="fact_orders",
+                params={"column": "total_amount", "pk_column": "order_id"},
+            )
+    finally:
+        engine.dispose()
+
+
+def test_postgres_target_resolver_resolve_with_keys_noop_returns_empty_keys() -> None:
+    engine, captured = _sqlite_orders_engine()
+    try:
+        resolver = PostgresTargetSetResolver(engine=engine, max_target_rows=1)
+        captured.clear()
+        target_set, keys = resolver.resolve_with_keys(
+            report_run_id="run-1",
+            check_id="fact_orders.schema_drift",
+            action_id="schema_drift_ticket",
+            table="fact_orders",
+            params={"check_id": "fact_orders.schema_drift"},
+        )
+        assert target_set == TargetSet(
+            count=0,
+            fingerprint=canonical_fingerprint({"table": "fact_orders", "primary_keys": []}),
+        )
+        assert keys == frozenset()
+        assert captured == []
+    finally:
+        engine.dispose()

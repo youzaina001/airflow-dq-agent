@@ -17,6 +17,7 @@ from airflow_dq_agent.config import DEFAULT_MAX_TARGET_ROWS
 from airflow_dq_agent.contracts.models import (
     DestructiveRank,
     Dimension,
+    TargetMembership,
 )
 from airflow_dq_agent.contracts.remediations import (
     RemediationAction,
@@ -62,6 +63,8 @@ class GovernedAction:
     _render: RenderAction
     _validate: ValidateAction
     _referenced_tables: ReferencedTables = _no_referenced_tables
+    target_membership: TargetMembership = "all_failed_rows"
+    mutates_source: bool = False
 
     @property
     def action_id(self) -> str:
@@ -356,6 +359,8 @@ def _register_governed_action(
     render: RenderAction,
     validate: ValidateAction = _validate_no_additional_rules,
     referenced_tables: ReferencedTables = _no_referenced_tables,
+    target_membership: TargetMembership = "all_failed_rows",
+    mutates_source: bool = False,
     optional_params: list[str] | None = None,
     notes: str = "",
 ) -> GovernedAction:
@@ -376,6 +381,8 @@ def _register_governed_action(
         render,
         validate,
         referenced_tables,
+        target_membership=target_membership,
+        mutates_source=mutates_source,
     )
 
 
@@ -393,6 +400,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             preview_sql="-- no-op: alert only for {check_id} on {table}",
             derive=_derive_no_op,
             render=_render_no_op,
+            target_membership="no_row_targets",
         ),
         _register_governed_action(
             "quarantine_nulls",
@@ -440,6 +448,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             preview_sql="UPDATE warehouse.{table} SET {column} = :fill_value WHERE {column} IS NULL",
             derive=_derive_null_fill,
             render=_render_null_fill,
+            mutates_source=True,
             notes="fill_value is a bound parameter. Column must be in the table contract.",
         ),
         _register_governed_action(
@@ -489,6 +498,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             derive=_derive_dedupe,
             render=_render_dedupe,
             validate=_validate_primary_key,
+            target_membership="duplicate_extras_keep_min_pk",
             notes="HIGH rank: HITL must approve. v1 copies dupes; it does not DELETE.",
         ),
         _register_governed_action(
@@ -502,6 +512,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             preview_sql="-- schema drift is a contract change, not a DML step",
             derive=_derive_no_op,
             render=_render_no_op,
+            target_membership="no_row_targets",
         ),
     )
 }

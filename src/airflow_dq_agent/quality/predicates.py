@@ -184,7 +184,7 @@ def failed_rows(spec: CheckView, frames: Mapping[str, pl.DataFrame]) -> pl.DataF
         if not keys:
             raise ValueError(f"{spec.check_id} does not declare a business_key")
         duplicates = df.group_by(keys).len().filter(pl.col("len") > 1).select(keys)
-        return df.join(duplicates, on=keys, how="inner")
+        return df.join(duplicates, on=keys, how="inner", nulls_equal=True)
     if spec.dimension is Dimension.REFERENTIAL_INTEGRITY:
         fk_column, ref_table, ref_column = _foreign_key(spec)
         right = frames[ref_table].select(pl.col(ref_column).alias("_ref"))

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
-from typing import Protocol
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent import check_policy
+from airflow_dq_agent.action_definitions import get_governed_action
 from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
 from airflow_dq_agent.contracts.models import (
     CandidateAction,
@@ -42,6 +43,78 @@ class TargetSetResolver(Protocol):
         table: str,
         params: dict[str, object],
     ) -> TargetSet: ...
+
+
+@runtime_checkable
+class _KeyAwareTargetSetResolver(Protocol):
+    """Optional resolver seam returning transient PK tuples for compile-time overlap checks."""
+
+    def resolve_with_keys(
+        self,
+        *,
+        report_run_id: str,
+        check_id: str,
+        action_id: str,
+        table: str,
+        params: dict[str, object],
+    ) -> tuple[TargetSet, frozenset[tuple[Any, ...]]]: ...
+
+
+def _block_conflicting_executable_items(
+    items: list[ExecutablePlanItem | NonExecutablePlanItem],
+    resolved_keys: Mapping[str, frozenset[tuple[Any, ...]]],
+) -> list[ExecutablePlanItem | NonExecutablePlanItem]:
+    """Block compiled mutating items that collide on controlled step or target PKs."""
+    step_groups: dict[tuple[str, str, str], list[str]] = {}
+    table_key_items: dict[str, dict[tuple[Any, ...], list[str]]] = {}
+
+    for item in items:
+        if not isinstance(item, ExecutablePlanItem):
+            continue
+        if not get_governed_action(item.action_id).mutates:
+            continue
+        step_key = (item.action_id, item.table, canonical_fingerprint(dict(item.params)))
+        step_groups.setdefault(step_key, []).append(item.item_id)
+        row_keys = resolved_keys.get(item.item_id)
+        if row_keys:
+            by_key = table_key_items.setdefault(item.table, {})
+            for pk in row_keys:
+                by_key.setdefault(pk, []).append(item.item_id)
+
+    duplicate_step_ids = {
+        item_id for group in step_groups.values() if len(group) > 1 for item_id in group
+    }
+    overlapping_pk_ids = {
+        item_id
+        for by_key in table_key_items.values()
+        for group in by_key.values()
+        if len(group) > 1
+        for item_id in group
+    }
+    if not duplicate_step_ids and not overlapping_pk_ids:
+        return items
+
+    updated: list[ExecutablePlanItem | NonExecutablePlanItem] = []
+    for item in items:
+        if isinstance(item, ExecutablePlanItem) and item.item_id in duplicate_step_ids:
+            updated.append(
+                NonExecutablePlanItem(
+                    item_id=item.item_id,
+                    evidence=item.evidence,
+                    reason="conflicting candidate actions target the same remediation step",
+                )
+            )
+        elif isinstance(item, ExecutablePlanItem) and item.item_id in overlapping_pk_ids:
+            updated.append(
+                NonExecutablePlanItem(
+                    item_id=item.item_id,
+                    evidence=item.evidence,
+                    reason="overlapping remediation target sets share primary keys",
+                )
+            )
+        else:
+            updated.append(item)
+    return updated
 
 
 def _blocked_item(
@@ -81,6 +154,7 @@ def compile_remediation_plan(
     report_failures = check_policy.failed_checks_by_id(report)
     items: list[ExecutablePlanItem | NonExecutablePlanItem] = []
     covered: set[str] = set()
+    resolved_keys: dict[str, frozenset[tuple[Any, ...]]] = {}
     duplicate_identities = {
         identity
         for identity, count in Counter(
@@ -88,6 +162,10 @@ def compile_remediation_plan(
         ).items()
         if count > 1
     }
+    evidence_counts: Counter[str] = Counter()
+    for requested in candidate.candidate_actions:
+        evidence_counts.update({entry.check_id for entry in requested.evidence})
+    shared_check_ids = {check_id for check_id, count in evidence_counts.items() if count > 1}
 
     if report.incomplete:
         for index, requested in enumerate(candidate.candidate_actions):
@@ -115,6 +193,30 @@ def compile_remediation_plan(
                     entry.check_id for entry in evidence if entry.check_id in report_failures
                 )
                 continue
+            if any(entry.check_id in shared_check_ids for entry in evidence):
+                items.append(
+                    _blocked_item(
+                        index=index,
+                        evidence=evidence,
+                        reason="overlapping candidate actions share quality evidence",
+                    )
+                )
+                covered.update(
+                    entry.check_id for entry in evidence if entry.check_id in report_failures
+                )
+                continue
+            if len(evidence) != len({entry.check_id for entry in evidence}):
+                items.append(
+                    _blocked_item(
+                        index=index,
+                        evidence=evidence,
+                        reason="candidate action repeats quality evidence",
+                    )
+                )
+                covered.update(
+                    entry.check_id for entry in evidence if entry.check_id in report_failures
+                )
+                continue
             try:
                 justification = check_policy.justify_action(
                     action_id=requested.action_id,
@@ -124,14 +226,24 @@ def compile_remediation_plan(
                 specs = justification.specs
                 if any(spec.table != specs[0].table for spec in specs):
                     raise ValueError("one plan item cannot target more than one contracted table")
+                row_keys: frozenset[tuple[Any, ...]] | None = None
                 try:
-                    target_set = target_sets.resolve(
-                        report_run_id=report.run_id,
-                        check_id=specs[0].check_id,
-                        action_id=requested.action_id,
-                        table=specs[0].table,
-                        params=justification.params,
-                    )
+                    if isinstance(target_sets, _KeyAwareTargetSetResolver):
+                        target_set, row_keys = target_sets.resolve_with_keys(
+                            report_run_id=report.run_id,
+                            check_id=specs[0].check_id,
+                            action_id=requested.action_id,
+                            table=specs[0].table,
+                            params=justification.params,
+                        )
+                    else:
+                        target_set = target_sets.resolve(
+                            report_run_id=report.run_id,
+                            check_id=specs[0].check_id,
+                            action_id=requested.action_id,
+                            table=specs[0].table,
+                            params=justification.params,
+                        )
                 except TargetSetLimitExceededError as exc:
                     raise check_policy.PolicyRefusal(
                         "target set exceeded safety cap",
@@ -152,6 +264,8 @@ def compile_remediation_plan(
                     policy_fingerprint=policy_snapshot_fingerprint(specs, requested.action_id),
                 )
                 items.append(item)
+                if row_keys:
+                    resolved_keys[item.item_id] = row_keys
                 covered.update(entry.check_id for entry in evidence)
             except (KeyError, ValueError) as exc:
                 items.append(
@@ -168,6 +282,9 @@ def compile_remediation_plan(
                 covered.update(
                     entry.check_id for entry in evidence if entry.check_id in report_failures
                 )
+
+    items = _block_conflicting_executable_items(items, resolved_keys)
+    resolved_keys.clear()
 
     omitted = [
         QualityEvidence(check_id=check_id, contract_id=failed.contract_id)

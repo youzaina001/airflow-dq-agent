@@ -18,6 +18,7 @@ from airflow_dq_agent.contracts.models import (
     QualityEvidence,
     QualitySuiteReport,
     RemediationPlan,
+    TargetMembership,
     TargetSet,
     ToolCallRecord,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "QualitySuiteReport",
     "RemediationPlan",
     "TableContract",
+    "TargetMembership",
     "TargetSet",
     "ToolCallRecord",
     "get_table_contract",

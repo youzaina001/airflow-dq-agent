@@ -51,6 +51,11 @@ def render_shadow_review(prepared: Mapping[str, Any]) -> str:
             lines.append(f"Failed checks: {', '.join(item.evidence_check_ids)}")
             lines.append(f"Proposed effect: {action.metadata.description}")
             lines.append(f"Exact target count: {item.target_count}")
+            if item.target_membership == "duplicate_extras_keep_min_pk":
+                lines.append(
+                    "Target membership: duplicate extras only (keeps MIN(pk); "
+                    "suite violation membership includes every row in each duplicate group)"
+                )
             lines.append(f"Risk: {action.metadata.destructive_rank.value}")
             lines.append(
                 "Reversibility: " + ("reversible" if item.reversible else "not reversible")
