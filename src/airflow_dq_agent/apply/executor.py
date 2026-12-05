@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
-from typing import Protocol
+from datetime import datetime
+from typing import NamedTuple, Protocol
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
 from airflow_dq_agent.action_definitions import (
@@ -29,41 +29,39 @@ from airflow_dq_agent.contracts.models import (
     QualitySuiteReport,
     RemediationPlan,
 )
-from airflow_dq_agent.planning.integrity import (
-    verify_admission_integrity,
-    verify_evaluation_integrity,
-    verify_executable_params,
-    verify_plan_integrity,
-    verify_report_integrity,
+from airflow_dq_agent.planning.admission import (
+    AdmissionConsumedError,
+    CommittedApplyRecord,
+    admitted_transaction,
 )
-from airflow_dq_agent.planning.policy_snapshot import verify_policy_snapshot
+from airflow_dq_agent.planning.authorization import authorize_apply, authorize_dry_run
+from airflow_dq_agent.planning.integrity import verify_executable_params, verify_plan_integrity
 from airflow_dq_agent.planning.targets import (
     PostgresTargetSetResolver,
     TargetSetLimitExceededError,
+    TargetSetRechecker,
 )
 from airflow_dq_agent.traces.lineage import apply_result_event
-from airflow_dq_agent.traces.writer import JsonlAuditSink, append_event
+from airflow_dq_agent.traces.writer import JsonlAuditSink, LineageAppender, append_event
 from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
 
 logger = logging.getLogger(__name__)
 
 
-class _AdmissionConsumed(PermissionError):
-    """Raised in-transaction when the admission already carries a committed result."""
-
-
-def _is_serialization_failure(exc: BaseException) -> bool:
-    """Detect a SQLSTATE 40001 abort: the txn rolled back, commit fate unknown."""
-    return getattr(getattr(exc, "orig", None), "sqlstate", None) == "40001"
-
-
-def _is_expired_admission(exc: BaseException) -> bool:
-    """An in-transaction expiry must still recover a result that already committed."""
-    return isinstance(exc, PermissionError) and "apply admission has expired" in str(exc)
-
-
 class _AuditEventSink(Protocol):
     def append(self, event: AuditEvent) -> None: ...
+
+
+class _ApplyOutcome(NamedTuple):
+    result: ApplyResult
+    event: AuditEvent | None
+
+
+class _SettingsLineage:
+    """The default Audit Lineage appender: the module level `append_event`, built from settings."""
+
+    def append(self, event: AuditEvent) -> object:
+        return append_event(event)
 
 
 class AppliedStep(BaseModel):
@@ -83,14 +81,23 @@ class ApplyResult(BaseModel):
     steps: list[AppliedStep] = Field(default_factory=list)
 
 
-def _resolve_apply_binding(
+def _require_one_warehouse_source(
+    entry_point: str,
+    *,
+    binding: WarehouseBinding | None,
+    engine: Engine | None,
+    dsn: str | None,
+) -> None:
+    if sum(value is not None for value in (binding, engine, dsn)) > 1:
+        raise ValueError(f"{entry_point} accepts one of binding, engine, or dsn")
+
+
+def _resolve_binding(
     *,
     binding: WarehouseBinding | None,
     engine: Engine | None,
     dsn: str | None,
 ) -> WarehouseBinding:
-    if sum(value is not None for value in (binding, engine, dsn)) > 1:
-        raise ValueError("apply_plan accepts one of binding, engine, or dsn")
     if binding is not None:
         return binding
     if engine is not None:
@@ -98,55 +105,34 @@ def _resolve_apply_binding(
     return WarehouseBinding(make_engine(dsn or get_settings().apply_dsn))
 
 
-def _require_apply_warehouse_environment(
+def _require_warehouse_environment(
     plan: RemediationPlan,
-    admission: ApplyAdmission,
     *,
     binding: WarehouseBinding,
+    refusing: str,
+    admission: ApplyAdmission | None = None,
 ) -> None:
-    applied = binding.environment_id
-    if applied != plan.warehouse_environment_id or applied != admission.warehouse_environment_id:
+    connected = binding.environment_id
+    if connected != plan.warehouse_environment_id or (
+        admission is not None and connected != admission.warehouse_environment_id
+    ):
         raise PermissionError(
-            "Refusing apply: apply connection is a different warehouse/environment"
+            f"Refusing {refusing}: {refusing} connection is a different warehouse/environment"
         )
 
 
-def _refuse_consumed_admission(connection: object, admission: ApplyAdmission) -> None:
-    consumed = connection.execute(  # type: ignore[attr-defined]
-        text("SELECT dq.admission_consumed(:admission_id)"),
-        {"admission_id": admission.admission_id},
-    ).scalar()
-    if consumed:
-        raise _AdmissionConsumed("Refusing apply: apply admission has already been consumed")
-
-
-def _recover_committed_result(
-    database: Engine,
+def _rebuild_committed_result(
+    record: CommittedApplyRecord,
     *,
     plan: RemediationPlan,
-    evaluation: EvalReport,
     admission: ApplyAdmission,
-) -> ApplyResult | None:
-    """Return the already committed result for this admission, without mutating.
+) -> ApplyResult:
+    """Verify a committed apply record against the supplied payloads and rebuild ApplyResult.
 
-    Deliberately read-only: a repeated or expired call may report the committed
-    outcome, but the lookup never authorizes a new mutation and never mints
-    fresh authority.  A payload that does not bind the committed evidence is
-    refused instead of being silently accepted.
+    A payload that does not bind the committed evidence is refused instead of being silently
+    accepted.
     """
-    with database.begin() as connection:
-        connection.execute(text("SET TRANSACTION READ ONLY"))
-        row = connection.execute(
-            text(
-                "SELECT run_id, plan_id, target_count, rowcount, event_body "
-                "FROM dq.committed_apply_result(:admission_id)"
-            ),
-            {"admission_id": admission.admission_id},
-        ).first()
-    if row is None:
-        return None
-    run_id, apply_log_plan_id, _target_count, _rowcount_total, event_body = row
-    body = json.loads(event_body) if isinstance(event_body, (str, bytes)) else event_body
+    body = record.event_body
 
     def _refuse(detail: str) -> PermissionError:
         return PermissionError(
@@ -156,7 +142,7 @@ def _recover_committed_result(
 
     if not isinstance(body, dict):
         raise _refuse("event body is not an object")
-    if apply_log_plan_id != plan.plan_id:
+    if record.plan_id != plan.plan_id:
         raise _refuse("apply log plan_id does not match")
     bound = {
         "kind": "apply_succeeded",
@@ -182,7 +168,7 @@ def _recover_committed_result(
         if entry.get("action_id") != item.action_id or entry.get("table") != item.table:
             raise _refuse("apply step evidence does not match the supplied plan")
         action = get_governed_action(item.action_id)
-        rendered = action.render(table=item.table, params=item.params, run_id=str(run_id))
+        rendered = action.render(table=item.table, params=item.params, run_id=record.run_id)
         estimated = entry.get("estimated_rows")
         rowcount = entry.get("rowcount")
         steps.append(
@@ -192,7 +178,7 @@ def _recover_committed_result(
                 rowcount=rowcount if isinstance(rowcount, int) else None,
             )
         )
-    recomputed = _result_fingerprint(plan, admission, str(run_id), False, steps)
+    recomputed = _result_fingerprint(plan, admission, record.run_id, False, steps)
     if recomputed != body.get("apply_result_fingerprint"):
         raise _refuse("result fingerprint does not match the committed evidence")
     result_id = body.get("apply_result_id")
@@ -205,59 +191,12 @@ def _recover_committed_result(
         apply_result_id=result_id,
         fingerprint=recomputed,
         audit_event_id=event_id,
-        run_id=str(run_id),
+        run_id=record.run_id,
         dry_run=False,
         plan_id=plan.plan_id,
         admission_id=admission.admission_id,
         steps=steps,
     )
-
-
-def _require_plan_admission(
-    plan: RemediationPlan,
-    evaluation: EvalReport,
-    admission: ApplyAdmission,
-    *,
-    report: QualitySuiteReport,
-    connection: object | None = None,
-) -> None:
-    if plan.blocked or any(not isinstance(item, ExecutablePlanItem) for item in plan.items):
-        raise PermissionError("Refusing apply: remediation plan is blocked")
-    if not evaluation.passed:
-        raise PermissionError("Refusing apply: remediation-plan evaluation did not pass")
-    verify_report_integrity(report, refusing="apply")
-    verify_plan_integrity(plan, refusing="apply")
-    verify_evaluation_integrity(plan, evaluation, refusing="apply")
-    verify_admission_integrity(plan, evaluation, admission, refusing="apply")
-    verify_policy_snapshot(plan, admission=admission, refusing="apply", after="admission")
-    verify_executable_params(plan, report=report, refusing="apply")
-    if not admission.decision_event_id.strip():
-        raise ValueError("apply_plan requires a persisted predecessor audit event id")
-    if connection is not None:
-        _refuse_consumed_admission(connection, admission)
-
-
-def _require_dry_run(
-    plan: RemediationPlan,
-    evaluation: EvalReport,
-    *,
-    report: QualitySuiteReport,
-    admission: ApplyAdmission | None = None,
-) -> None:
-    if plan.blocked or any(not isinstance(item, ExecutablePlanItem) for item in plan.items):
-        raise PermissionError("Refusing dry run: remediation plan is blocked")
-    if not evaluation.passed:
-        raise PermissionError("Refusing dry run: remediation-plan evaluation did not pass")
-    verify_report_integrity(report, refusing="dry run")
-    verify_plan_integrity(plan, refusing="dry run")
-    verify_evaluation_integrity(plan, evaluation, refusing="dry run")
-    verify_policy_snapshot(plan, refusing="dry run", after="evaluation")
-    verify_executable_params(plan, report=report, refusing="dry run")
-    predecessor_id = (
-        admission.decision_event_id if admission is not None else evaluation.audit_event_id
-    )
-    if not predecessor_id or not predecessor_id.strip():
-        raise ValueError("apply_plan dry run requires a persisted predecessor audit event id")
 
 
 def _result_fingerprint(
@@ -287,27 +226,14 @@ def _result_fingerprint(
     )
 
 
-def _set_controlled_transaction_mode(connection: object, *, dry_run: bool) -> None:
-    """Freeze the target snapshot before locking/re-rendering controlled predicates.
-
-    The target summary deliberately never retains raw primary keys.  Serializable
-    isolation therefore makes the subsequent controlled DML observe the same target
-    snapshot that was fingerprinted and locked; a conflicting phantom causes the
-    whole transaction to abort rather than expanding the approved target set.
-    """
-    connection.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))  # type: ignore[attr-defined]
-    if dry_run:
-        connection.execute(text("SET TRANSACTION READ ONLY"))  # type: ignore[attr-defined]
-
-
-def _record_apply_result(
-    connection: object,
+def _record_apply_result_params(
     *,
     event: AuditEvent,
     result: ApplyResult,
     plan: RemediationPlan,
     admission: ApplyAdmission,
-) -> None:
+) -> dict[str, object]:
+    """Assemble `dq.record_apply_result` SQL parameters before arming the final deadline."""
     target_count = sum(
         item.target_set.count for item in plan.items if isinstance(item, ExecutablePlanItem)
     )
@@ -315,28 +241,34 @@ def _record_apply_result(
         [item.target_set.fingerprint for item in plan.items if isinstance(item, ExecutablePlanItem)]
     )
     rowcounts = [step.rowcount for step in result.steps if step.rowcount is not None]
-    connection.execute(  # type: ignore[attr-defined]
+    return {
+        "event_id": event.event_id,
+        "kind": event.kind,
+        "body": json.dumps(event.model_dump(mode="json"), sort_keys=True, separators=(",", ":")),
+        "run_id": result.run_id,
+        "plan_id": plan.plan_id,
+        "admission_id": admission.admission_id,
+        "item_id": "whole-plan",
+        "action_id": "whole_plan",
+        "table_name": "multiple",
+        "target_count": target_count,
+        "target_fingerprint": target_fingerprint,
+        "rowcount": sum(rowcounts) if rowcounts else None,
+    }
+
+
+def _record_apply_result(
+    connection: Connection,
+    *,
+    params: dict[str, object],
+) -> None:
+    connection.execute(
         text(
             "SELECT dq.record_apply_result("
             ":event_id, :kind, CAST(:body AS jsonb), :run_id, :plan_id, :admission_id, "
             ":item_id, :action_id, :table_name, :target_count, :target_fingerprint, :rowcount)"
         ),
-        {
-            "event_id": event.event_id,
-            "kind": event.kind,
-            "body": json.dumps(
-                event.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-            ),
-            "run_id": result.run_id,
-            "plan_id": plan.plan_id,
-            "admission_id": admission.admission_id,
-            "item_id": "whole-plan",
-            "action_id": "whole_plan",
-            "table_name": "multiple",
-            "target_count": target_count,
-            "target_fingerprint": target_fingerprint,
-            "rowcount": sum(rowcounts) if rowcounts else None,
-        },
+        params,
     )
 
 
@@ -348,6 +280,7 @@ def _emit_apply_failed(
     result: ApplyResult,
     resolved_run_id: str,
     dry_run: bool,
+    trail: LineageAppender,
 ) -> None:
     failure = apply_result_event(
         plan,
@@ -361,38 +294,7 @@ def _emit_apply_failed(
         reasons=["controlled apply failed before a result could be admitted"],
         failed=True,
     )
-    append_event(failure)
-
-
-def _read_apply_clock(
-    clock: Callable[[], datetime] | None,
-    now: datetime | None,
-) -> datetime:
-    if clock is not None:
-        return clock()
-    if now is not None:
-        return now
-    return datetime.now(UTC)
-
-
-def _arm_admission_deadline(
-    connection: object,
-    admission: ApplyAdmission,
-    *,
-    clock: Callable[[], datetime] | None,
-    now: datetime | None,
-) -> None:
-    """A spent admission must refuse; a zero timeout would disable the wait bound."""
-    reading = _read_apply_clock(clock, now)
-    remaining_ms = int((admission.expires_at - reading).total_seconds() * 1000)
-    if reading > admission.expires_at or remaining_ms <= 0:
-        raise PermissionError("Refusing apply: apply admission has expired")
-    connection.execute(  # type: ignore[attr-defined]
-        text(f"SET LOCAL statement_timeout = {remaining_ms}")
-    )
-    connection.execute(  # type: ignore[attr-defined]
-        text(f"SET LOCAL lock_timeout = {remaining_ms}")
-    )
+    trail.append(failure)
 
 
 def _export_supplementary_apply_event(sink: _AuditEventSink, event: AuditEvent) -> None:
@@ -408,197 +310,226 @@ def _export_supplementary_apply_event(sink: _AuditEventSink, event: AuditEvent) 
         )
 
 
-def apply_plan(
+_TARGET_SET_DRIFT = "Refusing apply: controlled target set changed after plan compilation"
+
+
+def _recheck_targets(
+    resolver: TargetSetRechecker,
+    connection: Connection,
+    executable: list[ExecutablePlanItem],
+) -> None:
+    """Refuse unless every controlled target set still equals the one the plan was built on."""
+    for item in executable:
+        try:
+            actual_targets = resolver.recheck(connection, item)
+        except TargetSetLimitExceededError as exc:
+            raise PermissionError(_TARGET_SET_DRIFT) from exc
+        if actual_targets != item.target_set:
+            raise PermissionError(_TARGET_SET_DRIFT)
+
+
+def _step_evidence(steps: list[AppliedStep]) -> list[AppliedStepEvidence]:
+    return [
+        AppliedStepEvidence(
+            action_id=step.rendered.action_id,
+            table=step.rendered.table,
+            estimated_rows=step.estimated_rows,
+            rowcount=step.rowcount,
+        )
+        for step in steps
+    ]
+
+
+def dry_run_plan(
     plan: RemediationPlan,
     evaluation: EvalReport,
-    admission: ApplyAdmission | None = None,
     *,
     report: QualitySuiteReport,
-    dry_run: bool = True,
     binding: WarehouseBinding | None = None,
     engine: Engine | None = None,
     dsn: str | None = None,
     run_id: str | None = None,
-    now: datetime | None = None,
-    audit_sink: _AuditEventSink | None = None,
-    clock: Callable[[], datetime] | None = None,
+    resolver: TargetSetRechecker | None = None,
+    audit_trail: LineageAppender | None = None,
 ) -> ApplyResult:
-    """Recheck a whole-plan admission, lock targets, and mutate only matching rows.
+    """Preview a plan in a read only transaction: recheck the targets, render, mutate nothing.
 
-    The apply path never accepts a candidate proposal.  It validates the immutable
-    admission first, then recomputes each controlled target set in the same database
-    transaction that either records a dry run or performs all mutation statements.
-    A timestamp sampled before that transaction does not authorize a later write.
+    A dry run needs no admission. It is authorized by the evaluation alone, and its `dry_run`
+    event follows the evaluation's own audit event. The event is appended to `audit_trail` after
+    the transaction has committed, so a failing append surfaces as itself and is never reported
+    as a second `apply_failed` event. `resolver` and `audit_trail` default as in `apply_plan`.
     """
-    applied_at = _read_apply_clock(clock, now)
-    if sum(value is not None for value in (binding, engine, dsn)) > 1:
-        raise ValueError("apply_plan accepts one of binding, engine, or dsn")
-    if dry_run:
-        _require_dry_run(plan, evaluation, report=report, admission=admission)
-    else:
-        if admission is None:
-            raise PermissionError("Refusing apply: mutation requires an apply admission")
-        _require_plan_admission(plan, evaluation, admission, report=report)
-    resolved_binding = _resolve_apply_binding(binding=binding, engine=engine, dsn=dsn)
-    if not dry_run:
-        assert admission is not None
-        _require_apply_warehouse_environment(
-            plan,
-            admission,
-            binding=resolved_binding,
-        )
-    database = resolved_binding.engine
-    if not dry_run:
-        assert admission is not None
-        if applied_at > admission.expires_at:
-            try:
-                recovered = _recover_committed_result(
-                    database, plan=plan, evaluation=evaluation, admission=admission
-                )
-            except Exception:
-                logger.warning(
-                    "expired-admission recovery lookup failed; refusing the expired admission"
-                )
-                recovered = None
-            if recovered is not None:
-                return recovered
-            raise PermissionError("Refusing apply: apply admission has expired")
+    _require_one_warehouse_source("dry_run_plan", binding=binding, engine=engine, dsn=dsn)
+    authorize_dry_run(plan, evaluation, report=report)
+    resolved_binding = _resolve_binding(binding=binding, engine=engine, dsn=dsn)
+    _require_warehouse_environment(plan, binding=resolved_binding, refusing="dry run")
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
-    resolver = PostgresTargetSetResolver(binding=resolved_binding)
-    result = ApplyResult(
-        run_id=resolved_run_id,
-        dry_run=dry_run,
-        plan_id=plan.plan_id,
-        admission_id=admission.admission_id if admission else None,
+    target_resolver: TargetSetRechecker = (
+        resolver if resolver is not None else PostgresTargetSetResolver(binding=resolved_binding)
     )
-    sink: _AuditEventSink = audit_sink if audit_sink is not None else JsonlAuditSink()
-    event: AuditEvent | None = None
+    trail: LineageAppender = audit_trail if audit_trail is not None else _SettingsLineage()
+    result = ApplyResult(run_id=resolved_run_id, dry_run=True, plan_id=plan.plan_id)
     try:
-        with database.begin() as connection:
-            _set_controlled_transaction_mode(connection, dry_run=dry_run)
-            if not dry_run:
-                assert admission is not None
-                _arm_admission_deadline(connection, admission, clock=clock, now=now)
-                _require_plan_admission(
-                    plan,
-                    evaluation,
-                    admission,
-                    report=report,
-                    connection=connection,
-                )
+        with resolved_binding.engine.begin() as connection:
+            # Freeze the target snapshot before re-checking controlled predicates.
+            connection.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            _recheck_targets(target_resolver, connection, executable)
+            verify_plan_integrity(plan, refusing="dry run")
+            verify_executable_params(plan, report=report, refusing="dry run")
             for item in executable:
-                try:
-                    actual_targets = (
-                        resolver.resolve_item(connection, item)
-                        if dry_run
-                        else resolver.lock_and_resolve(connection, item)
-                    )
-                except TargetSetLimitExceededError as exc:
-                    raise PermissionError(
-                        "Refusing apply: controlled target set changed after plan compilation"
-                    ) from exc
-                if actual_targets != item.target_set:
-                    raise PermissionError(
-                        "Refusing apply: controlled target set changed after plan compilation"
-                    )
-            refusing = "dry run" if dry_run else "apply"
-            verify_plan_integrity(plan, refusing=refusing)
-            verify_executable_params(plan, report=report, refusing=refusing)
-            for item in executable:
-                action = get_governed_action(item.action_id)
-                rendered = action.render(
+                rendered = get_governed_action(item.action_id).render(
                     table=item.table, params=item.params, run_id=resolved_run_id
                 )
-                if dry_run:
-                    result.steps.append(
-                        AppliedStep(rendered=rendered, estimated_rows=item.target_set.count)
-                    )
-                    continue
-                assert admission is not None
-                _arm_admission_deadline(connection, admission, clock=clock, now=now)
-                rowcount: int | None = 0
-                if action.mutates:
-                    mutation = connection.execute(text(rendered.sql), rendered.params)
-                    rowcount = int(mutation.rowcount) if mutation.rowcount is not None else None
                 result.steps.append(
-                    AppliedStep(
-                        rendered=rendered, estimated_rows=item.target_set.count, rowcount=rowcount
-                    )
+                    AppliedStep(rendered=rendered, estimated_rows=item.target_set.count)
                 )
             result.fingerprint = _result_fingerprint(
-                plan, admission, resolved_run_id, dry_run, result.steps
+                plan, None, resolved_run_id, True, result.steps
             )
             event = apply_result_event(
                 plan,
                 evaluation,
-                admission,
+                None,
                 result_id=result.apply_result_id,
                 result_fingerprint=result.fingerprint,
-                dry_run=dry_run,
-                apply_steps=[
-                    AppliedStepEvidence(
-                        action_id=step.rendered.action_id,
-                        table=step.rendered.table,
-                        estimated_rows=step.estimated_rows,
-                        rowcount=step.rowcount,
-                    )
-                    for step in result.steps
-                ],
+                dry_run=True,
+                apply_steps=_step_evidence(result.steps),
             )
             result.audit_event_id = event.event_id
-            if not dry_run:
-                assert admission is not None
-                _arm_admission_deadline(connection, admission, clock=clock, now=now)
-                try:
-                    _record_apply_result(
-                        connection, event=event, result=result, plan=plan, admission=admission
-                    )
-                except IntegrityError as exc:
-                    raise _AdmissionConsumed(
-                        "Refusing apply: apply admission has already been consumed"
-                    ) from exc
-        if dry_run:
-            assert event is not None
-            append_event(event)
-    except _AdmissionConsumed as exc:
-        assert admission is not None
-        recovered = _recover_committed_result(
-            database, plan=plan, evaluation=evaluation, admission=admission
-        )
-        if recovered is not None:
-            return recovered
-        raise PermissionError(
-            "Refusing apply: apply admission has already been consumed and its "
-            "committed result could not be recovered"
-        ) from exc
-    except Exception as exc:
-        if (
-            not dry_run
-            and admission is not None
-            and (_is_serialization_failure(exc) or _is_expired_admission(exc))
-        ):
-            recovered = _recover_committed_result(
-                database, plan=plan, evaluation=evaluation, admission=admission
-            )
-            if recovered is not None:
-                return recovered
-            if _is_serialization_failure(exc):
-                raise PermissionError(
-                    "Refusing apply: apply could not commit under concurrent access and "
-                    "its committed result could not be recovered"
-                ) from exc
-            raise
+    except Exception:
         _emit_apply_failed(
             plan,
             evaluation,
-            admission,
+            None,
             result=result,
             resolved_run_id=resolved_run_id,
-            dry_run=dry_run,
+            dry_run=True,
+            trail=trail,
         )
         raise
-    if not dry_run:
-        assert event is not None
-        _export_supplementary_apply_event(sink, event)
+    trail.append(event)
     return result
+
+
+def apply_plan(
+    plan: RemediationPlan,
+    evaluation: EvalReport,
+    *,
+    apply_admission: ApplyAdmission,
+    report: QualitySuiteReport,
+    binding: WarehouseBinding | None = None,
+    engine: Engine | None = None,
+    dsn: str | None = None,
+    run_id: str | None = None,
+    audit_sink: _AuditEventSink | None = None,
+    resolver: TargetSetRechecker | None = None,
+    audit_trail: LineageAppender | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> ApplyResult:
+    """Recheck a whole-plan admission, lock targets, and mutate only matching rows.
+
+    The apply path requires a keyword-only `apply_admission` and never accepts a candidate
+    proposal. It validates the immutable admission first, then recomputes each controlled target
+    set in the same database transaction that performs all mutation statements. Both entry-time
+    checks and in-transaction deadline arming read `clock` (never a static pre-transaction `now`
+    timestamp), and time spent arming PostgreSQL timeouts is rechecked before starting each
+    guarded statement.
+
+    `resolver` rechecks target sets and defaults to a PostgreSQL resolver over the resolved
+    binding. `audit_trail` receives the authoritative lineage event written outside the apply
+    transaction (`apply_failed`) and defaults to the settings audit trail. `audit_sink`
+    receives only the supplementary export after a committed apply.
+    """
+    _require_one_warehouse_source("apply_plan", binding=binding, engine=engine, dsn=dsn)
+    authorize_apply(plan, evaluation, apply_admission, report=report)
+    resolved_binding = _resolve_binding(binding=binding, engine=engine, dsn=dsn)
+    _require_warehouse_environment(
+        plan, admission=apply_admission, binding=resolved_binding, refusing="apply"
+    )
+    resolved_run_id = run_id or uuid4().hex
+    executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
+    target_resolver: TargetSetRechecker = (
+        resolver if resolver is not None else PostgresTargetSetResolver(binding=resolved_binding)
+    )
+    trail: LineageAppender = audit_trail if audit_trail is not None else _SettingsLineage()
+    result = ApplyResult(
+        run_id=resolved_run_id,
+        dry_run=False,
+        plan_id=plan.plan_id,
+        admission_id=apply_admission.admission_id,
+    )
+
+    def _run_apply_body(
+        connection: Connection,
+        arm_deadline: Callable[[], None],
+    ) -> _ApplyOutcome:
+        _recheck_targets(target_resolver, connection, executable)
+        verify_plan_integrity(plan, refusing="apply")
+        verify_executable_params(plan, report=report, refusing="apply")
+        for item in executable:
+            action = get_governed_action(item.action_id)
+            rendered = action.render(table=item.table, params=item.params, run_id=resolved_run_id)
+            arm_deadline()
+            rowcount: int | None = 0
+            if action.mutates:
+                mutation = connection.execute(text(rendered.sql), rendered.params)
+                rowcount = int(mutation.rowcount) if mutation.rowcount is not None else None
+            result.steps.append(
+                AppliedStep(
+                    rendered=rendered, estimated_rows=item.target_set.count, rowcount=rowcount
+                )
+            )
+        result.fingerprint = _result_fingerprint(
+            plan, apply_admission, resolved_run_id, False, result.steps
+        )
+        event = apply_result_event(
+            plan,
+            evaluation,
+            apply_admission,
+            result_id=result.apply_result_id,
+            result_fingerprint=result.fingerprint,
+            dry_run=False,
+            apply_steps=_step_evidence(result.steps),
+        )
+        result.audit_event_id = event.event_id
+        record_params = _record_apply_result_params(
+            event=event,
+            result=result,
+            plan=plan,
+            admission=apply_admission,
+        )
+        arm_deadline()
+        try:
+            _record_apply_result(connection, params=record_params)
+        except IntegrityError as exc:
+            raise AdmissionConsumedError(
+                "Refusing apply: apply admission has already been consumed"
+            ) from exc
+        return _ApplyOutcome(result=result, event=event)
+
+    outcome = admitted_transaction(
+        resolved_binding.engine,
+        apply_admission,
+        authorize=lambda: authorize_apply(plan, evaluation, apply_admission, report=report),
+        run=_run_apply_body,
+        recover=lambda record: _ApplyOutcome(
+            result=_rebuild_committed_result(record, plan=plan, admission=apply_admission),
+            event=None,
+        ),
+        on_failure=lambda: _emit_apply_failed(
+            plan,
+            evaluation,
+            apply_admission,
+            result=result,
+            resolved_run_id=resolved_run_id,
+            dry_run=False,
+            trail=trail,
+        ),
+        clock=clock,
+    )
+    if outcome.event is not None:
+        sink: _AuditEventSink = audit_sink if audit_sink is not None else JsonlAuditSink()
+        _export_supplementary_apply_event(sink, outcome.event)
+    return outcome.result

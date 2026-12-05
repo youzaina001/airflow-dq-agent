@@ -43,6 +43,12 @@ class AtomicAuditSink(AuditSink, Protocol):
     def record_report(self, report: QualitySuiteReport, event: AuditEvent) -> None: ...
 
 
+class LineageAppender(Protocol):
+    """Appends one event to the authoritative Audit Lineage. `AuditTrail` satisfies it."""
+
+    def append(self, event: AuditEvent) -> object: ...
+
+
 @dataclass(frozen=True)
 class MirrorOutcome:
     """The non-throwing result of the supplementary JSONL mirror write."""

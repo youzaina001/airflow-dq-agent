@@ -192,9 +192,8 @@ def dq_daily() -> None:
             result = apply_plan(
                 plan,
                 evaluation,
-                admission,
+                apply_admission=admission,
                 report=report,
-                dry_run=False,
                 binding=WarehouseBinding(apply_engine),
             )
         finally:

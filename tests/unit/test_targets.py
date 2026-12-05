@@ -265,7 +265,7 @@ def test_postgres_target_resolver_resolve_executes_limit_and_fails_closed_on_sql
         engine.dispose()
 
 
-def test_lock_and_resolve_and_resolve_item_use_item_count_plus_one_cap() -> None:
+def test_recheck_uses_item_count_plus_one_cap() -> None:
     engine, captured = _sqlite_orders_engine()
     try:
         resolver = PostgresTargetSetResolver(engine=engine, max_target_rows=100_000)
@@ -273,12 +273,11 @@ def test_lock_and_resolve_and_resolve_item_use_item_count_plus_one_cap() -> None
 
         with engine.connect() as conn:
             captured.clear()
-            assert resolver.resolve_item(conn, zero_item) == zero_item.target_set
-            assert resolver.lock_and_resolve(conn, zero_item) == zero_item.target_set
-        assert len(captured) == 2
-        for sql, params in captured:
-            assert "LIMIT" in sql
-            assert _param_values(params) == [1]
+            assert resolver.recheck(conn, zero_item) == zero_item.target_set
+        assert len(captured) == 1
+        sql, params = captured[0]
+        assert "LIMIT" in sql
+        assert _param_values(params) == [1]
 
         with engine.begin() as conn:
             conn.execute(
@@ -291,13 +290,11 @@ def test_lock_and_resolve_and_resolve_item_use_item_count_plus_one_cap() -> None
         with engine.connect() as conn:
             captured.clear()
             with pytest.raises(TargetSetLimitExceededError, match="exceeded safety cap of 0 rows"):
-                resolver.resolve_item(conn, zero_item)
-            with pytest.raises(TargetSetLimitExceededError, match="exceeded safety cap of 0 rows"):
-                resolver.lock_and_resolve(conn, zero_item)
-        assert len(captured) == 2
-        for sql, params in captured:
-            assert "LIMIT" in sql
-            assert _param_values(params) == [1]
+                resolver.recheck(conn, zero_item)
+        assert len(captured) == 1
+        sql, params = captured[0]
+        assert "LIMIT" in sql
+        assert _param_values(params) == [1]
 
         with engine.begin() as conn:
             conn.execute(
@@ -310,12 +307,11 @@ def test_lock_and_resolve_and_resolve_item_use_item_count_plus_one_cap() -> None
 
         with engine.connect() as conn:
             captured.clear()
-            assert resolver.resolve_item(conn, two_item) == two_item.target_set
-            assert resolver.lock_and_resolve(conn, two_item) == two_item.target_set
-        assert len(captured) == 2
-        for sql, params in captured:
-            assert "LIMIT" in sql
-            assert _param_values(params) == [3]
+            assert resolver.recheck(conn, two_item) == two_item.target_set
+        assert len(captured) == 1
+        sql, params = captured[0]
+        assert "LIMIT" in sql
+        assert _param_values(params) == [3]
 
         with engine.begin() as conn:
             conn.execute(
@@ -328,13 +324,11 @@ def test_lock_and_resolve_and_resolve_item_use_item_count_plus_one_cap() -> None
         with engine.connect() as conn:
             captured.clear()
             with pytest.raises(TargetSetLimitExceededError, match="exceeded safety cap of 2 rows"):
-                resolver.resolve_item(conn, two_item)
-            with pytest.raises(TargetSetLimitExceededError, match="exceeded safety cap of 2 rows"):
-                resolver.lock_and_resolve(conn, two_item)
-        assert len(captured) == 2
-        for sql, params in captured:
-            assert "LIMIT" in sql
-            assert _param_values(params) == [3]
+                resolver.recheck(conn, two_item)
+        assert len(captured) == 1
+        sql, params = captured[0]
+        assert "LIMIT" in sql
+        assert _param_values(params) == [3]
     finally:
         engine.dispose()
 

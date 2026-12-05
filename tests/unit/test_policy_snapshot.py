@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from airflow_dq_agent import action_definitions
-from airflow_dq_agent.apply import apply_plan
+from airflow_dq_agent.apply import apply_plan, dry_run_plan
 from airflow_dq_agent.contracts import (
     ApplyAdmission,
     CandidateAction,
@@ -248,7 +248,13 @@ def test_referenced_contract_drift_blocks_already_issued_admission(
     _drift_table_contract(monkeypatch, "dim_product", "drifted_ref_col")
 
     with pytest.raises(PermissionError, match="policy snapshot drifted") as refused:
-        apply_plan(plan, evaluation, admission, report=report, dry_run=False, now=NOW)
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            clock=lambda: NOW,
+        )
     _assert_safe_refusal(refused.value)
 
 
@@ -331,7 +337,7 @@ def test_policy_snapshot_drift_refuses_admission_evaluation_and_dry_run(
     _assert_safe_refusal(refused_admission.value)
 
     with pytest.raises(PermissionError, match="policy snapshot drifted") as refused_dry_run:
-        apply_plan(plan, evaluation, report=report, dry_run=True, now=NOW)
+        dry_run_plan(plan, evaluation, report=report)
     _assert_safe_refusal(refused_dry_run.value)
 
 

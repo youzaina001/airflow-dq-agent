@@ -39,29 +39,28 @@ def _responded_at(value: object) -> datetime:
 def parse_approval_output(output: Mapping[str, Any], *, approver_ids: Set[str]) -> HumanDecision:
     """Parse the provider's structured output and fail closed on malformed identity."""
     if bool(output.get("timedout")):
-        return HumanDecision(
+        decision = HumanDecision(
             decision="Timeout",
             actor="airflow-timeout",
             note=None,
             decided_at=_responded_at(output.get("responded_at")),
         )
+        return validate_human_decision(decision, approver_ids=approver_ids)
     chosen = output.get("chosen_options")
     if not isinstance(chosen, list) or not all(isinstance(option, str) for option in chosen):
         raise PermissionError("Malformed ApprovalOperator output: chosen_options is required")
     # Match the Airflow user id only. Airflow 3.4 stores the editable, non-unique
     # display name as "name", so a name match would let a renamed user approve.
     actor = _actor_field(output.get("responded_by_user"), "id")
-    if actor is None or actor not in approver_ids:
-        raise PermissionError("ApprovalOperator responder is not an allow-listed Airflow user")
-    note = _note(output.get("params_input"))
-    if "Approve" in chosen and not note:
-        raise PermissionError("ApprovalOperator approval requires a non-empty approval_note")
-    return HumanDecision(
+    if actor is None:
+        raise PermissionError("Refusing Human Decision: actor is not allow-listed")
+    decision = HumanDecision(
         decision="Approve" if "Approve" in chosen else "Reject",
         actor=actor,
-        note=note,
+        note=_note(output.get("params_input")),
         decided_at=_responded_at(output.get("responded_at")),
     )
+    return validate_human_decision(decision, approver_ids=approver_ids)
 
 
 _RECORDABLE_KINDS = frozenset({"Approve", "Reject", "Timeout"})
@@ -94,7 +93,8 @@ def record_human_decision(
     """Validate, fingerprint, persist Audit Lineage, then return the bound Human Decision."""
     if not isinstance(decision, HumanDecision):
         decision = parse_approval_output(decision, approver_ids=approver_ids)
-    decision = validate_human_decision(decision, approver_ids=approver_ids)
+    else:
+        decision = validate_human_decision(decision, approver_ids=approver_ids)
     decision = decision.model_copy(update={"fingerprint": human_decision_fingerprint(decision)})
     resolved = binding or DecisionBinding()
     if resolved.review_fingerprint and resolved.review_fingerprint.strip():
