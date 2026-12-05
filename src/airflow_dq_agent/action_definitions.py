@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from airflow_dq_agent.config import DEFAULT_MAX_TARGET_ROWS
 from airflow_dq_agent.contracts.models import (
     DestructiveRank,
     Dimension,
@@ -21,7 +22,7 @@ from airflow_dq_agent.contracts.remediations import (
     RemediationAction,
     validate_common_params,
 )
-from airflow_dq_agent.contracts.tables import TableContract, get_table_contract
+from airflow_dq_agent.contracts.tables import TableContract, get_table_contract, quote_ident
 from airflow_dq_agent.quality.registry import CheckSpec, get_check_spec
 
 
@@ -44,6 +45,12 @@ ReferencedTables = Callable[[CheckSpec, TableContract], tuple[str, ...]]
 
 def _no_referenced_tables(_: CheckSpec, __: TableContract) -> tuple[str, ...]:
     return ()
+
+
+def _require_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
 
 
 @dataclass(frozen=True)
@@ -87,19 +94,28 @@ class GovernedAction:
             return errors
         return self._validate(get_table_contract(table), params)
 
-    def render(self, *, table: str, params: dict[str, Any], run_id: str) -> RenderedStep:
+    def render(
+        self,
+        *,
+        table: str,
+        params: dict[str, Any],
+        run_id: str,
+        target_row_limit: int | None = None,
+    ) -> RenderedStep:
+        resolved_limit = (
+            DEFAULT_MAX_TARGET_ROWS + 1
+            if target_row_limit is None
+            else _require_positive_int("target_row_limit", target_row_limit)
+        )
         errors = self.validate_params(table, params)
         if errors:
             raise ValueError(f"Unrenderable remediation step: {errors}")
-        return self._render(self.metadata, get_table_contract(table), params, run_id)
-
-
-def _quote(identifier: str) -> str:
-    return f'"{identifier}"'
-
-
-def _qualified(contract: TableContract) -> str:
-    return f"{_quote(contract.schema_name)}.{_quote(contract.table)}"
+        step = self._render(self.metadata, get_table_contract(table), params, run_id)
+        if step.target_sql is not None:
+            return step.model_copy(
+                update={"target_params": {**step.target_params, "row_limit": resolved_limit}}
+            )
+        return step
 
 
 def _require_column(spec: CheckSpec, message: str) -> str:
@@ -214,15 +230,18 @@ def _derive_null_fill(spec: CheckSpec, _: TableContract, params: dict[str, Any])
 def _quarantine_queries(
     contract: TableContract, pk_column: str, where_clause: str, *, join_clause: str = ""
 ) -> tuple[str, str]:
-    table = _qualified(contract)
-    pk = _quote(pk_column)
+    table = contract.quoted_qualified
+    pk = quote_ident(pk_column)
     return (
         "INSERT INTO dq.quarantine_rows (run_id, table_name, pk_json, reason, payload)\n"
         "SELECT :run_id, :table_name, jsonb_build_object(CAST(:pk_key AS text), t."
         + pk
         + "), :reason, to_jsonb(t)\n"
         + f"FROM {table} t{join_clause}\nWHERE {where_clause}",
-        f"SELECT t.{pk} FROM {table} t{join_clause} WHERE {where_clause} ORDER BY t.{pk}",
+        (
+            f"SELECT t.{pk} FROM {table} t{join_clause} WHERE {where_clause} "
+            f"ORDER BY t.{pk} LIMIT :row_limit"
+        ),
     )
 
 
@@ -259,7 +278,7 @@ def _render_no_op(
     return RenderedStep(
         action_id=action.action_id,
         table=contract.table,
-        sql=f"-- {action.action_id}: no source mutation for {_quote(contract.table)}",
+        sql=f"-- {action.action_id}: no source mutation for {quote_ident(contract.table)}",
     )
 
 
@@ -267,7 +286,7 @@ def _render_nulls(
     action: RemediationAction, contract: TableContract, params: dict[str, Any], run_id: str
 ) -> RenderedStep:
     return _quarantine_step(
-        action, contract, f"t.{_quote(str(params['column']))} IS NULL", run_id=run_id
+        action, contract, f"t.{quote_ident(str(params['column']))} IS NULL", run_id=run_id
     )
 
 
@@ -284,9 +303,9 @@ def _render_orphans(
     action: RemediationAction, contract: TableContract, params: dict[str, Any], run_id: str
 ) -> RenderedStep:
     ref = get_table_contract(str(params["ref_table"]))
-    fk = _quote(str(params["fk_column"]))
-    ref_column = _quote(str(params["ref_column"]))
-    join = f" LEFT JOIN {_qualified(ref)} r ON r.{ref_column} = t.{fk}"
+    fk = quote_ident(str(params["fk_column"]))
+    ref_column = quote_ident(str(params["ref_column"]))
+    join = f" LEFT JOIN {ref.quoted_qualified} r ON r.{ref_column} = t.{fk}"
     return _quarantine_step(
         action, contract, f"r.{ref_column} IS NULL", run_id=run_id, join_clause=join
     )
@@ -297,9 +316,9 @@ def _render_dedupe(
 ) -> RenderedStep:
     business_key = params["business_key"]
     keys = business_key if isinstance(business_key, (list, tuple)) else [business_key]
-    quoted_keys = ", ".join(f"s.{_quote(str(column))}" for column in keys)
-    pk = _quote(str(params["pk_column"]))
-    table = _qualified(contract)
+    quoted_keys = ", ".join(f"s.{quote_ident(str(column))}" for column in keys)
+    pk = quote_ident(str(params["pk_column"]))
+    table = contract.quoted_qualified
     where = f"t.{pk} NOT IN (SELECT MIN(s.{pk}) FROM {table} s GROUP BY {quoted_keys})"
     return _quarantine_step(action, contract, where, run_id=run_id)
 
@@ -308,16 +327,18 @@ def _render_null_fill(
     action: RemediationAction, contract: TableContract, params: dict[str, Any], _: str
 ) -> RenderedStep:
     column_name = str(params["column"])
-    column = _quote(column_name)
+    column = quote_ident(column_name)
     fill_value = contract.coerce_column_value(column_name, params["fill_value"])
-    table = _qualified(contract)
-    pk = _quote(_single_pk(contract))
+    table = contract.quoted_qualified
+    pk = quote_ident(_single_pk(contract))
     return RenderedStep(
         action_id=action.action_id,
         table=contract.table,
         sql=f"UPDATE {table} SET {column} = :fill_value WHERE {column} IS NULL",
         params={"fill_value": fill_value},
-        target_sql=f"SELECT t.{pk} FROM {table} t WHERE t.{column} IS NULL ORDER BY t.{pk}",
+        target_sql=(
+            f"SELECT t.{pk} FROM {table} t WHERE t.{column} IS NULL ORDER BY t.{pk} LIMIT :row_limit"
+        ),
     )
 
 

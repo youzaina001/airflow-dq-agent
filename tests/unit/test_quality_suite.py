@@ -3,6 +3,8 @@ from datetime import date, datetime
 import polars as pl
 import pytest
 from psycopg.errors import UndefinedTable, UniqueViolation
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import ProgrammingError
 
 from airflow_dq_agent.action_definitions import get_governed_action
@@ -15,12 +17,13 @@ from airflow_dq_agent.contracts import (
     TargetSet,
 )
 from airflow_dq_agent.contracts.models import CheckStatus
-from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
+from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, TableContract
 from airflow_dq_agent.demo import green_report, seeded_failure_report
 from airflow_dq_agent.planning import compile_remediation_plan
-from airflow_dq_agent.quality import run_suite_on_frames
+from airflow_dq_agent.quality import read_quality_suite, run_suite_on_frames
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckSpec, get_check_spec
 from airflow_dq_agent.quality.suite import load_frames
+from airflow_dq_agent.warehouse.db import READ_CONNECTION_FAILED
 
 
 def _contracted_frames() -> dict[str, pl.DataFrame]:
@@ -321,7 +324,7 @@ def test_load_frames_omits_undefined_warehouse_tables(monkeypatch: pytest.Monkey
     available = _contracted_frames()
 
     def fake_read(query: str, connection: object) -> pl.DataFrame:
-        table = query.rsplit(".", 1)[-1]
+        table = query.rsplit(".", 1)[-1].strip('"')
         if table == "fact_orders":
             raise ProgrammingError(
                 query,
@@ -410,3 +413,319 @@ def test_empty_and_all_error_suites_are_not_all_pass() -> None:
         passed.outcome_summary(),
     }
     assert len(summaries) == 5
+
+
+def test_table_contract_quoting_seam_and_identifier_rejection() -> None:
+    from airflow_dq_agent.contracts.tables import quote_ident, require_ident
+
+    assert require_ident("order_id") == "order_id"
+    assert quote_ident("order_id") == '"order_id"'
+    assert TABLE_CONTRACTS["fact_orders"].quoted_qualified == '"warehouse"."fact_orders"'
+
+    with pytest.raises(ValueError, match="invalid identifier"):
+        require_ident("bad;drop")
+    with pytest.raises(ValueError, match="invalid identifier"):
+        quote_ident("bad;drop")
+
+    bad_contract = TableContract.model_construct(
+        table="bad;drop",
+        schema_name="warehouse",
+        grain="none",
+        description="bad",
+        columns=[],
+        primary_key=[],
+        foreign_keys=[],
+    )
+    with pytest.raises(ValueError, match="invalid identifier"):
+        _ = bad_contract.quoted_qualified
+
+
+def test_schema_drift_rows_evaluates_observed_columns_directly() -> None:
+    from airflow_dq_agent.quality.predicates import schema_drift_rows
+
+    spec = get_check_spec("dim_customer.schema_drift")
+    matched = schema_drift_rows(
+        spec, {"dim_customer": TABLE_CONTRACTS["dim_customer"].column_names}
+    )
+    assert matched.height == 0
+    assert matched.columns == ["kind", "column"]
+
+    missing_table = schema_drift_rows(spec, {})
+    assert missing_table.to_dicts() == [{"kind": "missing_table", "column": "dim_customer"}]
+
+    expected = TABLE_CONTRACTS["dim_customer"].column_names
+    drifted = schema_drift_rows(
+        spec,
+        {
+            "dim_customer": [
+                *(c for c in expected if c not in {"email", "country"}),
+                "z_extra",
+                "a_extra",
+            ]
+        },
+    )
+    assert drifted.to_dicts() == [
+        {"kind": "extra", "column": "a_extra"},
+        {"kind": "extra", "column": "z_extra"},
+        {"kind": "missing", "column": "country"},
+        {"kind": "missing", "column": "email"},
+    ]
+
+
+def test_load_frames_projects_quoted_contract_columns_without_select_star(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    available = _contracted_frames()
+    queries: list[str] = []
+
+    def fake_read(query: str, connection: object) -> pl.DataFrame:
+        queries.append(query)
+        table = query.rsplit(".", 1)[-1].strip('"')
+        return available[table]
+
+    monkeypatch.setattr(pl, "read_database", fake_read)
+
+    loaded = load_frames(_StubEngine())  # type: ignore[arg-type]
+
+    assert set(loaded) == set(TABLE_CONTRACTS)
+    assert queries
+    for query in queries:
+        assert "SELECT *" not in query
+        assert 'FROM "warehouse".' in query
+    orders_query = next(query for query in queries if '"fact_orders"' in query)
+    assert orders_query == (
+        'SELECT "order_id", "customer_sk", "order_ts", "status", "total_amount", "currency" '
+        'FROM "warehouse"."fact_orders"'
+    )
+
+
+def test_read_quality_suite_sqlite_inspects_columns_and_projects_without_select_star(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    statements: list[str] = []
+    read_queries: dict[str, str] = {}
+
+    def capture_sql(_conn: Connection, _cursor: object, statement: str, *_: object) -> None:
+        statements.append(statement)
+
+    real_read_database = pl.read_database
+
+    def spy_read_database(query: str, *args: object, **kwargs: object) -> pl.DataFrame:
+        table = query.rsplit(".", 1)[-1].strip('"')
+        read_queries[table] = query
+        return real_read_database(query, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pl, "read_database", spy_read_database)
+    event.listen(engine, "before_cursor_execute", capture_sql)
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ATTACH DATABASE ':memory:' AS warehouse"))
+            conn.execute(
+                text(
+                    "CREATE TABLE warehouse.dim_customer ("
+                    "customer_sk INTEGER, customer_nk TEXT, email TEXT, country TEXT, "
+                    "signup_date TEXT, is_active INTEGER, "
+                    "shadow_segment TEXT, huge_uncontracted_blob TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO warehouse.dim_customer VALUES "
+                    "(1, 'C1', 'c1@example.test', 'US', '2025-01-01', 1, 'vip', 'blob')"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE warehouse.dim_product ("
+                    "product_sk INTEGER, sku TEXT, category TEXT, unit_price REAL, active_flag INTEGER)"
+                )
+            )
+            conn.execute(
+                text("INSERT INTO warehouse.dim_product VALUES (1, 'S1', 'devices', 1.0, 1)")
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE warehouse.fact_orders ("
+                    "order_id INTEGER, customer_sk INTEGER, order_ts TEXT, status TEXT, currency TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO warehouse.fact_orders VALUES "
+                    "(1, 1, '2025-01-01T00:00:00', 'paid', 'USD')"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE warehouse.fact_order_items ("
+                    "order_item_id INTEGER, order_id INTEGER, product_sk INTEGER, "
+                    "qty INTEGER, unit_price REAL)"
+                )
+            )
+            conn.execute(text("INSERT INTO warehouse.fact_order_items VALUES (1, 1, 1, 1, 1.0)"))
+            conn.execute(text("CREATE TABLE warehouse.dim_site (only_unexpected_col TEXT)"))
+            conn.execute(text("INSERT INTO warehouse.dim_site VALUES ('unexpected')"))
+            conn.execute(
+                text(
+                    "CREATE TABLE warehouse.dim_patient ("
+                    "patient_sk INTEGER, subject_id TEXT, site_sk INTEGER, "
+                    "sex TEXT, birth_year INTEGER, enrolled_on TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO warehouse.dim_patient VALUES "
+                    "(1, 'SUBJ1', 1, 'F', 1990, '2025-01-01')"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE TABLE warehouse.fact_visits ("
+                    "visit_id INTEGER, patient_sk INTEGER, visit_code TEXT, "
+                    "window_start TEXT, window_end TEXT, visit_date TEXT, status TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO warehouse.fact_visits VALUES "
+                    "(1, 1, 'SCR', '2025-01-01', '2025-01-02', '2025-01-01', 'completed')"
+                )
+            )
+            # Deliberately omit warehouse.fact_adverse_events to trigger NoSuchTableError.
+
+        statements.clear()
+        report = read_quality_suite(engine)
+    finally:
+        engine.dispose()
+
+    assert read_queries
+    assert all("SELECT *" not in sql for sql in statements)
+    assert all("SELECT *" not in sql for sql in read_queries.values())
+
+    assert "shadow_segment" not in read_queries["dim_customer"]
+    assert "huge_uncontracted_blob" not in read_queries["dim_customer"]
+    assert "shadow_segment" in report.observed_columns["dim_customer"]
+    assert "huge_uncontracted_blob" in report.observed_columns["dim_customer"]
+    cust_drift = report.get("dim_customer.schema_drift")
+    assert cust_drift is not None and cust_drift.failed
+    assert {row["column"] for row in cust_drift.sample_failures} == {
+        "shadow_segment",
+        "huge_uncontracted_blob",
+    }
+    cust_email = report.get("dim_customer.email.validity")
+    assert cust_email is not None and cust_email.status == CheckStatus.PASS
+
+    assert "total_amount" not in read_queries["fact_orders"]
+    assert "total_amount" not in report.observed_columns["fact_orders"]
+    orders_completeness = report.get("fact_orders.total_amount.completeness")
+    assert orders_completeness is not None
+    assert orders_completeness.status == CheckStatus.ERROR
+    orders_drift = report.get("fact_orders.schema_drift")
+    assert orders_drift is not None and orders_drift.failed
+    assert any(
+        row["kind"] == "missing" and row["column"] == "total_amount"
+        for row in orders_drift.sample_failures
+    )
+
+    assert "dim_site" not in read_queries
+    assert report.observed_columns["dim_site"] == ["only_unexpected_col"]
+    site_drift = report.get("dim_site.schema_drift")
+    assert site_drift is not None and site_drift.failed
+    assert any(
+        row["kind"] == "extra" and row["column"] == "only_unexpected_col"
+        for row in site_drift.sample_failures
+    )
+    patient_site_ri = report.get("dim_patient.site_sk.referential_integrity")
+    assert patient_site_ri is not None
+    assert patient_site_ri.status == CheckStatus.ERROR
+    assert "missing column site_sk on dim_site" in patient_site_ri.message
+
+    assert "fact_adverse_events" not in read_queries
+    assert "fact_adverse_events" not in report.observed_columns
+    ae_drift = report.get("fact_adverse_events.schema_drift")
+    assert ae_drift is not None and ae_drift.failed
+    assert ae_drift.sample_failures == [{"kind": "missing_table", "column": "fact_adverse_events"}]
+    ae_severity = report.get("fact_adverse_events.severity.validity")
+    assert ae_severity is not None and ae_severity.status == CheckStatus.ERROR
+
+
+def test_run_suite_on_frames_evaluates_schema_drift_from_observed_columns_directly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frames = _contracted_frames()
+    frames["dim_site"] = pl.DataFrame()
+    observed = {table: list(df.columns) for table, df in frames.items()}
+    observed["dim_customer"] = [*observed["dim_customer"], "shadow_segment"]
+    observed["dim_site"] = ["only_unexpected_col"]
+
+    original_failed_rows = CheckSpec.failed_rows
+
+    def guard_schema_drift(self: CheckSpec, input_frames: object) -> pl.DataFrame:
+        if self.dimension.value == "schema_drift":
+            raise AssertionError("schema_drift must evaluate directly on observed_columns")
+        return original_failed_rows(self, input_frames)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(CheckSpec, "failed_rows", guard_schema_drift)
+
+    report = run_suite_on_frames(frames, observed_columns=observed)
+
+    cust_drift = report.get("dim_customer.schema_drift")
+    assert cust_drift is not None and cust_drift.failed
+    assert cust_drift.sample_failures == [{"kind": "extra", "column": "shadow_segment"}]
+    site_drift = report.get("dim_site.schema_drift")
+    assert site_drift is not None and site_drift.failed
+    assert report.observed_columns["dim_customer"] == observed["dim_customer"]
+
+
+def test_projected_columns_and_read_quality_suite_propagate_contract_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from airflow_dq_agent.quality.suite import build_projection_query, projected_columns
+
+    empty_contract = TableContract.model_construct(
+        table="empty_tbl",
+        schema_name="warehouse",
+        grain="none",
+        description="empty",
+        columns=[],
+        primary_key=[],
+        foreign_keys=[],
+    )
+    with pytest.raises(ValueError, match="declares no columns to project"):
+        projected_columns(empty_contract)
+    with pytest.raises(ValueError, match="has no columns to project"):
+        build_projection_query(empty_contract, ())
+
+    bad_contract = TableContract.model_construct(
+        table="bad;drop",
+        schema_name="warehouse",
+        grain="none",
+        description="bad",
+        columns=[],
+        primary_key=["id"],
+        foreign_keys=[],
+    )
+    with pytest.raises(ValueError, match="invalid identifier"):
+        build_projection_query(bad_contract, ("id",))
+
+    monkeypatch.setitem(TABLE_CONTRACTS, "empty_tbl", empty_contract)
+    with pytest.raises(ValueError, match="declares no columns to project"):
+        read_quality_suite(_StubEngine())  # type: ignore[arg-type]
+
+    monkeypatch.delitem(TABLE_CONTRACTS, "empty_tbl")
+    monkeypatch.setitem(TABLE_CONTRACTS, "bad_tbl", bad_contract)
+    with pytest.raises(ValueError, match="invalid identifier"):
+        read_quality_suite(_StubEngine())  # type: ignore[arg-type]
+
+
+def test_read_quality_suite_still_wraps_connection_value_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_read(query: str, connection: object) -> pl.DataFrame:
+        raise ValueError("driver connection failure")
+
+    monkeypatch.setattr(pl, "read_database", fail_read)
+    with pytest.raises(RuntimeError, match=f"^{READ_CONNECTION_FAILED}$"):
+        read_quality_suite(_StubEngine())  # type: ignore[arg-type]

@@ -117,7 +117,10 @@ if settings.registry_path is not None:
                     proposal,
                     candidate_evaluation=candidate_evaluation,
                     candidate_event_id=str(candidate_data["candidate_event_id"]),
-                    target_sets=PostgresTargetSetResolver(binding=WarehouseBinding(read_engine)),
+                    target_sets=PostgresTargetSetResolver(
+                        binding=WarehouseBinding(read_engine),
+                        max_target_rows=settings.max_target_rows,
+                    ),
                     persist=trail.append,
                     ttl=settings.apply_admission_ttl,
                 )

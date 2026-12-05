@@ -24,6 +24,7 @@ from airflow_dq_agent.planning.integrity import (
     plan_payload_fingerprint,
 )
 from airflow_dq_agent.planning.policy_snapshot import policy_snapshot_fingerprint
+from airflow_dq_agent.planning.targets import TargetSetLimitExceededError
 
 
 class TargetSetResolver(Protocol):
@@ -131,6 +132,11 @@ def compile_remediation_plan(
                         table=specs[0].table,
                         params=justification.params,
                     )
+                except TargetSetLimitExceededError as exc:
+                    raise check_policy.PolicyRefusal(
+                        "target set exceeded safety cap",
+                        blocked_reason="remediation target set exceeded configured row safety cap",
+                    ) from exc
                 except (KeyError, ValueError, SQLAlchemyError) as exc:
                     raise check_policy.PolicyRefusal(
                         "target lookup failed",

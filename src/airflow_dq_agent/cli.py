@@ -199,7 +199,10 @@ def _shadow_review(
                 proposal,
                 candidate_evaluation=evaluate_proposal(report, proposal),
                 candidate_event_id=candidate.event_id,
-                target_sets=PostgresTargetSetResolver(binding=WarehouseBinding(read_engine)),
+                target_sets=PostgresTargetSetResolver(
+                    binding=WarehouseBinding(read_engine),
+                    max_target_rows=settings.max_target_rows,
+                ),
                 persist=trail.append,
                 ttl=settings.apply_admission_ttl,
             )

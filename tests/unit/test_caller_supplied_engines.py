@@ -105,11 +105,13 @@ class RecordingEngine:
 def _capture_load_frames(monkeypatch: pytest.MonkeyPatch) -> list[Engine]:
     seen: list[Engine] = []
 
-    def fake_load_frames(engine: Engine) -> dict[str, Any]:
+    def fake_load_frames(
+        engine: Engine, **_: object
+    ) -> tuple[dict[str, Any], dict[str, list[str]]]:
         seen.append(engine)
-        return {}
+        return {}, {}
 
-    monkeypatch.setattr(f"{SUITE}.load_frames", fake_load_frames)
+    monkeypatch.setattr(f"{SUITE}.load_frames_and_observed_columns", fake_load_frames)
     return seen
 
 

@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LlmMode = Literal["replay", "live", "stub"]
 ApplyMode = Literal["off", "hitl"]
+DEFAULT_MAX_TARGET_ROWS = 100_000
 
 
 class Settings(BaseSettings):
@@ -39,6 +40,7 @@ class Settings(BaseSettings):
     catalog_mcp_host: str = "127.0.0.1"
     catalog_mcp_port: int = 8000
     sample_row_limit: int = 20
+    max_target_rows: int = Field(default=DEFAULT_MAX_TARGET_ROWS, gt=0)
     eval_citation_threshold: float = Field(default=0.8, ge=0.0, le=1.0)
     eval_groundedness_threshold: float = Field(default=0.8, ge=0.0, le=1.0)
 

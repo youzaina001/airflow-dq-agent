@@ -128,8 +128,8 @@ def test_load_frames_reads_the_registered_contract_schema(
     frames = load_frames(_StubEngine())  # type: ignore[arg-type]
 
     assert "ext_invoice" in frames
-    assert any("FROM analytics.ext_invoice" in query for query in queries)
-    assert all("FROM warehouse.ext_invoice" not in query for query in queries)
+    assert any('FROM "analytics"."ext_invoice"' in query for query in queries)
+    assert all('FROM "warehouse"."ext_invoice"' not in query for query in queries)
 
 
 def test_controlled_renderer_targets_registered_contract_schema() -> None:

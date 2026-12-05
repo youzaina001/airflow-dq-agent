@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import polars as pl
 from psycopg.errors import UndefinedTable
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import inspect
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import NoInspectionAvailable, NoSuchTableError, SQLAlchemyError
 
 from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
 from airflow_dq_agent.contracts.models import (
@@ -18,7 +19,13 @@ from airflow_dq_agent.contracts.models import (
     Dimension,
     QualitySuiteReport,
 )
-from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, get_table_contract
+from airflow_dq_agent.contracts.tables import (
+    TABLE_CONTRACTS,
+    TableContract,
+    get_table_contract,
+    quote_ident,
+)
+from airflow_dq_agent.quality.predicates import schema_drift_rows
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckSpec
 from airflow_dq_agent.warehouse.db import (
     make_engine,
@@ -86,30 +93,100 @@ def _is_undefined_table(exc: BaseException) -> bool:
     return False
 
 
-def load_frames(engine: Engine) -> dict[str, pl.DataFrame]:
-    frames: dict[str, pl.DataFrame] = {}
+def projected_columns(contract: TableContract) -> tuple[str, ...]:
+    """Return the deduplicated column projection required by a table contract and its checks."""
+    columns: list[str] = [*contract.primary_key, *contract.column_names]
+    for spec in CHECK_SPECS.values():
+        if spec.table == contract.table and spec.dimension is not Dimension.SCHEMA_DRIFT:
+            columns.extend(_needed_columns(spec))
+    unique = tuple(dict.fromkeys(columns))
+    if not unique:
+        raise ValueError(f"table contract {contract.table!r} declares no columns to project")
+    return unique
+
+
+def build_projection_query(contract: TableContract, columns: Sequence[str]) -> str:
+    """Build a quoted, explicitly projected SELECT query for one table contract."""
+    if not columns:
+        raise ValueError(f"table contract {contract.table!r} has no columns to project")
+    quoted_cols = ", ".join(quote_ident(col) for col in columns)
+    return f"SELECT {quoted_cols} FROM {contract.quoted_qualified}"
+
+
+def _build_table_projections() -> dict[str, tuple[tuple[str, ...], str]]:
+    projections: dict[str, tuple[tuple[str, ...], str]] = {}
     for table, contract in TABLE_CONTRACTS.items():
+        required = projected_columns(contract)
+        projections[table] = (required, build_projection_query(contract, required))
+    return projections
+
+
+def _fetch_observed_columns(conn: Connection, contract: TableContract) -> list[str] | None:
+    try:
+        inspector = inspect(conn)
+    except NoInspectionAvailable:
+        return None
+    columns = inspector.get_columns(contract.table, schema=contract.schema_name)
+    return [str(col["name"]) for col in columns]
+
+
+def load_frames_and_observed_columns(
+    engine: Engine,
+    *,
+    projections: Mapping[str, tuple[tuple[str, ...], str]] | None = None,
+) -> tuple[dict[str, pl.DataFrame], dict[str, list[str]]]:
+    """Load contracted columns per table while capturing observed DB columns for drift."""
+    resolved_projections = _build_table_projections() if projections is None else projections
+    frames: dict[str, pl.DataFrame] = {}
+    observed_by_table: dict[str, list[str]] = {}
+    for table, contract in TABLE_CONTRACTS.items():
+        required, default_query = resolved_projections[table]
         with engine.connect() as conn:
             try:
-                frames[table] = pl.read_database(
-                    f"SELECT * FROM {contract.qualified}",
-                    connection=conn,
-                )
+                observed = _fetch_observed_columns(conn, contract)
+            except NoSuchTableError:
+                continue
+            if observed is not None:
+                selected = tuple(col for col in required if col in set(observed))
+                if not selected:
+                    frames[table] = pl.DataFrame()
+                    observed_by_table[table] = observed
+                    continue
+                query = build_projection_query(contract, selected)
+            else:
+                query = default_query
+            try:
+                frame = pl.read_database(query, connection=conn)
             except Exception as exc:
                 if _is_undefined_table(exc):
                     continue
                 raise
+            frames[table] = frame
+            observed_by_table[table] = observed if observed is not None else list(frame.columns)
+    return frames, observed_by_table
+
+
+def load_frames(engine: Engine) -> dict[str, pl.DataFrame]:
+    frames, _ = load_frames_and_observed_columns(engine)
     return frames
 
 
-def observed_columns(frames: Mapping[str, pl.DataFrame]) -> dict[str, list[str]]:
+def _frame_observed_columns(frames: Mapping[str, pl.DataFrame]) -> dict[str, list[str]]:
     return {name: list(df.columns) for name, df in frames.items()}
 
 
-def _n_total(spec: CheckSpec, frames: Mapping[str, pl.DataFrame]) -> int:
+def observed_columns(frames: Mapping[str, pl.DataFrame]) -> dict[str, list[str]]:
+    return _frame_observed_columns(frames)
+
+
+def _n_total(
+    spec: CheckSpec,
+    frames: Mapping[str, pl.DataFrame],
+    observed_by_table: Mapping[str, Sequence[str]],
+) -> int:
     if spec.dimension is Dimension.SCHEMA_DRIFT:
         expected = set(get_table_contract(spec.table).column_names)
-        observed = set(frames[spec.table].columns) if spec.table in frames else set()
+        observed = set(observed_by_table.get(spec.table, ()))
         return len(expected | observed)
     return frames[spec.table].height
 
@@ -177,7 +254,16 @@ def _structural_error_message(spec: CheckSpec, frames: Mapping[str, pl.DataFrame
     return None
 
 
-def run_suite_on_frames(frames: Mapping[str, pl.DataFrame]) -> QualitySuiteReport:
+def run_suite_on_frames(
+    frames: Mapping[str, pl.DataFrame],
+    *,
+    observed_columns: Mapping[str, Sequence[str]] | None = None,
+) -> QualitySuiteReport:
+    resolved_observed: dict[str, list[str]] = (
+        {name: list(cols) for name, cols in observed_columns.items()}
+        if observed_columns is not None
+        else _frame_observed_columns(frames)
+    )
     checks: list[CheckResult] = []
     for spec in CHECK_SPECS.values():
         if spec.dimension is not Dimension.SCHEMA_DRIFT:
@@ -194,7 +280,10 @@ def run_suite_on_frames(frames: Mapping[str, pl.DataFrame]) -> QualitySuiteRepor
                 )
                 continue
         try:
-            evaluated = spec.failed_rows(frames)
+            if spec.dimension is Dimension.SCHEMA_DRIFT and observed_columns is not None:
+                evaluated = schema_drift_rows(spec, resolved_observed)
+            else:
+                evaluated = spec.failed_rows(frames)
         except (KeyError, pl.exceptions.ColumnNotFoundError) as exc:
             checks.append(
                 _result(
@@ -207,25 +296,26 @@ def run_suite_on_frames(frames: Mapping[str, pl.DataFrame]) -> QualitySuiteRepor
             )
             continue
         failed = _jsonable(evaluated)
-        n_total = _n_total(spec, frames)
+        n_total = _n_total(spec, frames, resolved_observed)
         checks.append(
             _result(spec, failed=failed, n_total=n_total, message=_message(spec, failed, n_total))
         )
     report = QualitySuiteReport(
         run_id=uuid4().hex,
         checks=checks,
-        observed_columns=observed_columns(frames),
+        observed_columns=resolved_observed,
     )
     return report.model_copy(update={"fingerprint": report_payload_fingerprint(report)})
 
 
 def read_quality_suite(engine: Engine) -> QualitySuiteReport:
     """Read contracted warehouse tables from an engine and evaluate the quality suite."""
+    projections = _build_table_projections()
     try:
-        frames = load_frames(engine)
+        frames, observed = load_frames_and_observed_columns(engine, projections=projections)
     except (SQLAlchemyError, ValueError):
         raise_read_connection_failed()
-    return run_suite_on_frames(frames)
+    return run_suite_on_frames(frames, observed_columns=observed)
 
 
 def run_quality_suite(

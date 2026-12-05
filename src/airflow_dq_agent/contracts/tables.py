@@ -12,10 +12,14 @@ DType = Literal["int64", "float64", "utf8", "date", "datetime", "bool"]
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _require_ident(value: str) -> str:
+def require_ident(value: str) -> str:
     if not _IDENT.fullmatch(value):
         raise ValueError(f"invalid identifier {value!r}")
     return value
+
+
+def quote_ident(name: str) -> str:
+    return f'"{require_ident(name)}"'
 
 
 class ColumnContract(BaseModel):
@@ -29,7 +33,7 @@ class ColumnContract(BaseModel):
     @field_validator("name")
     @classmethod
     def name_must_be_identifier(cls, value: str) -> str:
-        return _require_ident(value)
+        return require_ident(value)
 
     def coerce_value(self, value: Any, *, field_label: str | None = None) -> Any:
         """Coerce ``value`` to this column's declared dtype or raise ValueError."""
@@ -89,12 +93,12 @@ class TableContract(BaseModel):
     @field_validator("table", "schema_name")
     @classmethod
     def names_must_be_identifiers(cls, value: str) -> str:
-        return _require_ident(value)
+        return require_ident(value)
 
     @field_validator("primary_key")
     @classmethod
     def primary_key_must_be_identifiers(cls, value: list[str]) -> list[str]:
-        return [_require_ident(item) for item in value]
+        return [require_ident(item) for item in value]
 
     @field_validator("foreign_keys")
     @classmethod
@@ -102,7 +106,7 @@ class TableContract(BaseModel):
         cls, value: list[tuple[str, str, str]]
     ) -> list[tuple[str, str, str]]:
         return [
-            (_require_ident(column), _require_ident(ref_table), _require_ident(ref_column))
+            (require_ident(column), require_ident(ref_table), require_ident(ref_column))
             for column, ref_table, ref_column in value
         ]
 
@@ -113,6 +117,10 @@ class TableContract(BaseModel):
     @property
     def qualified(self) -> str:
         return f"{self.schema_name}.{self.table}"
+
+    @property
+    def quoted_qualified(self) -> str:
+        return f"{quote_ident(self.schema_name)}.{quote_ident(self.table)}"
 
     @property
     def column_names(self) -> list[str]:

@@ -247,6 +247,7 @@ def test_passing_shadow_review_leads_with_the_adopter_effect(
 ) -> None:
     path = _write(tmp_path, INVOICE_REGISTRY)
     _configure(monkeypatch, path)
+    monkeypatch.setenv("MAX_TARGET_ROWS", "77")
     events: list[AuditEvent] = []
 
     class _FakeEngine:
@@ -277,8 +278,10 @@ def test_passing_shadow_review_leads_with_the_adopter_effect(
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"
 
-        def __init__(self, *, binding: object) -> None:
+        def __init__(self, *, binding: object, max_target_rows: int | None = None) -> None:
             assert binding.engine.dsn.startswith("postgresql+psycopg://reader")  # type: ignore[attr-defined]
+            assert isinstance(max_target_rows, int) and not isinstance(max_target_rows, bool)
+            assert max_target_rows == 77
 
         def resolve(self, **_: object) -> TargetSet:
             return TargetSet(count=1, fingerprint="targets:invoice")

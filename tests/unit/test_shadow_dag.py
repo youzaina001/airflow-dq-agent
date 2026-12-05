@@ -206,6 +206,7 @@ def test_shadow_dag_prepares_one_registry_and_no_decision(
     monkeypatch.setenv("TRACE_POSTGRES", "true")
     monkeypatch.setenv("READ_DSN", "postgresql+psycopg://reader:x@localhost/warehouse")
     monkeypatch.setenv("AUDIT_DSN", "postgresql+psycopg://auditor:x@localhost/warehouse")
+    monkeypatch.setenv("MAX_TARGET_ROWS", "77")
     module, tasks = _load(monkeypatch, "dq_shadow_run")
     assert set(tasks) == {
         "run_suite_task",
@@ -239,8 +240,10 @@ def test_shadow_dag_prepares_one_registry_and_no_decision(
     class Targets:
         warehouse_environment_id = "localhost:5433/warehouse"
 
-        def __init__(self, *, binding: object) -> None:
+        def __init__(self, *, binding: object, max_target_rows: int | None = None) -> None:
             assert binding.engine.dsn.startswith("postgresql+psycopg://reader")  # type: ignore[attr-defined]
+            assert isinstance(max_target_rows, int) and not isinstance(max_target_rows, bool)
+            assert max_target_rows == 77
 
         def resolve(self, **_: object) -> TargetSet:
             return TargetSet(count=1, fingerprint="targets:invoice")
