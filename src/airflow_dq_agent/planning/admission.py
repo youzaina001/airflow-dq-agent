@@ -54,15 +54,8 @@ def _is_serialization_failure(exc: BaseException) -> bool:
     return getattr(getattr(exc, "orig", None), "sqlstate", None) == "40001"
 
 
-def _read_admission_clock(
-    clock: Callable[[], datetime] | None,
-    now: datetime | None,
-) -> datetime:
-    if clock is not None:
-        return clock()
-    if now is not None:
-        return now
-    return datetime.now(UTC)
+def _read_admission_clock(clock: Callable[[], datetime] | None) -> datetime:
+    return clock() if clock is not None else datetime.now(UTC)
 
 
 def _remaining_lifetime_ms(admission: ApplyAdmission, reading: datetime) -> int:
@@ -78,17 +71,16 @@ def _arm_admission_deadline(
     admission: ApplyAdmission,
     *,
     clock: Callable[[], datetime] | None,
-    now: datetime | None,
 ) -> None:
     """Bound the next statements by the admission's remaining lifetime, or refuse.
 
     Setting the timeouts takes time, so the clock is read again once they are in place: a
     statement must not start on an admission that expired while it was being armed.
     """
-    remaining_ms = _remaining_lifetime_ms(admission, _read_admission_clock(clock, now))
+    remaining_ms = _remaining_lifetime_ms(admission, _read_admission_clock(clock))
     connection.execute(text(f"SET LOCAL statement_timeout = {remaining_ms}"))
     connection.execute(text(f"SET LOCAL lock_timeout = {remaining_ms}"))
-    _remaining_lifetime_ms(admission, _read_admission_clock(clock, now))
+    _remaining_lifetime_ms(admission, _read_admission_clock(clock))
 
 
 def _refuse_consumed_admission(connection: Connection, admission: ApplyAdmission) -> None:
@@ -146,7 +138,6 @@ def admitted_transaction[R](
     recover: Callable[[CommittedApplyRecord], R],
     on_failure: Callable[[], None],
     clock: Callable[[], datetime] | None = None,
-    now: datetime | None = None,
 ) -> R:
     """Execute one apply transaction under a time-bounded, one-shot Apply Admission.
 
@@ -157,7 +148,7 @@ def admitted_transaction[R](
     recovery for consumed, serialization, and expiry triggers, and `on_failure`
     notification only for non-recovery failures.
     """
-    applied_at = _read_admission_clock(clock, now)
+    applied_at = _read_admission_clock(clock)
     if applied_at > admission.expires_at:
         try:
             record = _lookup_committed_result(database, admission)
@@ -175,7 +166,7 @@ def admitted_transaction[R](
             connection.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
             def arm_deadline() -> None:
-                _arm_admission_deadline(connection, admission, clock=clock, now=now)
+                _arm_admission_deadline(connection, admission, clock=clock)
 
             arm_deadline()
             authorize()

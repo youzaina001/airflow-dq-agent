@@ -197,7 +197,7 @@ def dq_external_invoice() -> None:
             result = apply_plan(
                 plan,
                 evaluation,
-                admission,
+                apply_admission=admission,
                 report=report,
                 binding=WarehouseBinding(apply_engine),
             )

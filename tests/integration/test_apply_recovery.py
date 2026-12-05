@@ -165,7 +165,7 @@ def test_repeated_apply_returns_the_original_committed_result(
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         dsn=credentials.apply_dsn,
         run_id="recovery-first",
@@ -173,7 +173,7 @@ def test_repeated_apply_returns_the_original_committed_result(
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         dsn=credentials.apply_dsn,
         run_id="recovery-second",
@@ -227,7 +227,7 @@ def test_concurrent_applies_commit_exactly_one_mutation(
             outcomes[index] = apply_plan(
                 plan,
                 evaluation,
-                admission,
+                apply_admission=admission,
                 report=report,
                 dsn=credentials.apply_dsn,
                 run_id=f"recovery-race-{index}",

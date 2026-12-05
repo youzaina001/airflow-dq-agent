@@ -1,6 +1,7 @@
 import inspect
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -386,10 +387,10 @@ def test_apply_uses_each_governed_action_mutation_capability(
     result = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=scoped_report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         resolver=_MatchingTargetResolver(),
         audit_sink=_NoopAuditSink(),
     )
@@ -416,10 +417,10 @@ def test_jsonl_fault_after_commit_keeps_terminal_apply_success(
         result = apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-jsonl-fault",
             audit_sink=sink,
             resolver=_MatchingTargetResolver(),
@@ -468,10 +469,10 @@ def test_a_failing_supplementary_export_after_commit_keeps_apply_success(
         result = apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-jsonl-export-fault",
             audit_sink=sink,
             resolver=_MatchingTargetResolver(),
@@ -505,10 +506,10 @@ def test_a_committed_apply_exports_to_the_default_jsonl_sink(
     apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=_CommitTrackingEngine(),  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-default-sink",
         resolver=_MatchingTargetResolver(),
     )
@@ -528,10 +529,10 @@ def test_a_refused_apply_records_apply_failed_through_the_default_audit_trail(
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=_CommitTrackingEngine(),  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-default-trail",
             audit_sink=_NoopAuditSink(),
             resolver=_LockBoomResolver(),
@@ -661,10 +662,10 @@ def test_retry_of_committed_admission_returns_the_original_result() -> None:
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-recovery-first",
         audit_sink=_ListSink(),
         resolver=_MatchingTargetResolver(),
@@ -676,10 +677,10 @@ def test_retry_of_committed_admission_returns_the_original_result() -> None:
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-recovery-second",
         audit_sink=_ListSink(),
         resolver=_MatchingTargetResolver(),
@@ -720,10 +721,10 @@ def test_unknown_committed_result_fails_closed_without_apply_failed() -> None:
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-unknown-commit",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
@@ -750,10 +751,10 @@ def test_recovery_refuses_a_tampered_committed_binding() -> None:
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-tamper-first",
         audit_sink=_ListSink(),
         resolver=_MatchingTargetResolver(),
@@ -769,10 +770,10 @@ def test_recovery_refuses_a_tampered_committed_binding() -> None:
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-tamper-second",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
@@ -793,10 +794,10 @@ def test_integrity_error_loser_recovers_the_committed_result() -> None:
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=winner,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-race-winner",
         resolver=_MatchingTargetResolver(),
         audit_sink=_NoopAuditSink(),
@@ -810,10 +811,10 @@ def test_integrity_error_loser_recovers_the_committed_result() -> None:
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=loser,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-race-loser",
         audit_sink=_NoopAuditSink(),
         resolver=_MatchingTargetResolver(),
@@ -846,10 +847,10 @@ def test_serialization_failure_loser_recovers_when_a_result_exists() -> None:
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=winner,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-serialization-winner",
         resolver=_MatchingTargetResolver(),
         audit_sink=_NoopAuditSink(),
@@ -863,10 +864,10 @@ def test_serialization_failure_loser_recovers_when_a_result_exists() -> None:
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=loser,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-serialization-loser",
         audit_sink=_NoopAuditSink(),
         resolver=_MatchingTargetResolver(),
@@ -897,10 +898,10 @@ def test_serialization_failure_without_committed_result_reports_unknown() -> Non
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-serialization-unknown",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
@@ -927,10 +928,10 @@ def test_expired_admission_with_committed_result_returns_it_read_only() -> None:
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-expiry-first",
         audit_sink=_ListSink(),
         resolver=_MatchingTargetResolver(),
@@ -942,10 +943,10 @@ def test_expired_admission_with_committed_result_returns_it_read_only() -> None:
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=expired,
+        clock=lambda: expired,
         run_id="unit-expiry-second",
         audit_sink=_ListSink(),
         resolver=_MatchingTargetResolver(),
@@ -989,10 +990,9 @@ def test_expiry_after_target_resolution_refuses_without_writing() -> None:
         outcome: object = apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
             clock=clock,
             run_id="unit-expiry-during-resolve",
             audit_sink=_NoopAuditSink(),
@@ -1039,10 +1039,9 @@ def test_expiry_while_the_deadline_is_armed_stops_before_the_next_statement() ->
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
             clock=clock,
             run_id="unit-expiry-while-arming",
             audit_sink=_NoopAuditSink(),
@@ -1071,10 +1070,10 @@ def test_an_expired_admission_without_a_committed_result_is_refused_with_the_typ
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=admission.expires_at + timedelta(seconds=1),
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
             run_id="unit-expired-at-entry",
             audit_sink=_NoopAuditSink(),
         )
@@ -1104,10 +1103,10 @@ def test_a_refusal_that_only_mentions_expiry_is_not_an_expired_admission() -> No
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-lookalike-expiry",
             audit_sink=_NoopAuditSink(),
             resolver=_LookalikeResolver(),
@@ -1137,10 +1136,10 @@ def test_committed_admission_expired_during_resolution_returns_original_result()
     first = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-expiry-committed-first",
         audit_sink=_NoopAuditSink(),
         resolver=_MatchingTargetResolver(),
@@ -1152,10 +1151,9 @@ def test_committed_admission_expired_during_resolution_returns_original_result()
     second = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
         clock=clock,
         run_id="unit-expiry-committed-second",
         audit_sink=_NoopAuditSink(),
@@ -1193,10 +1191,10 @@ def test_pre_commit_apply_failure_still_emits_apply_failed(
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             audit_sink=_NoopAuditSink(),
             resolver=_LockBoomResolver(),
             audit_trail=_RecordingTrail(lineage),
@@ -1243,10 +1241,10 @@ def test_apply_uses_a_serializable_snapshot_before_target_locking() -> None:
     apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-serializable-apply",
         audit_sink=_NoopAuditSink(),
         resolver=_SnapshotCheckingResolver(),
@@ -1473,10 +1471,10 @@ def test_target_set_limit_exceeded_becomes_a_drift_permission_error(
             apply_plan(
                 plan,
                 evaluation,
-                admission,
+                apply_admission=admission,
                 report=report,
                 engine=engine,  # type: ignore[arg-type]
-                now=now,
+                clock=lambda: now,
                 run_id="unit-limit-exceeded-apply",
                 audit_sink=_NoopAuditSink(),
                 resolver=_ExceededTargetResolver(),
@@ -1498,9 +1496,68 @@ def test_dry_run_and_apply_are_two_entry_points_with_no_dry_run_switch() -> None
 
     assert "dry_run" not in apply_parameters
     assert "dry_run" not in dry_run_parameters
-    assert apply_parameters["admission"].default is inspect.Parameter.empty
+    assert "admission" not in apply_parameters
+    assert "now" not in apply_parameters
+    assert apply_parameters["apply_admission"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert apply_parameters["apply_admission"].default is inspect.Parameter.empty
     # Nothing that only a mutation needs can be passed to a dry run.
-    assert {"admission", "now", "clock", "audit_sink"}.isdisjoint(dry_run_parameters)
+    assert {"apply_admission", "admission", "now", "clock", "audit_sink"}.isdisjoint(
+        dry_run_parameters
+    )
+
+
+def test_apply_plan_rejects_legacy_pr3_admission_and_now_call_shapes_before_connecting() -> None:
+    now = datetime(2026, 8, 30, tzinfo=UTC)
+    plan, evaluation, admission, report = _approved_quarantine_plan(now)
+
+    class _BeginTrackingEngine:
+        def __init__(self) -> None:
+            self.url = make_url("postgresql+psycopg://dq:dq@localhost:5433/warehouse")
+            self.begin_calls = 0
+
+        def begin(self) -> None:
+            self.begin_calls += 1
+            raise AssertionError("engine.begin() must not be called")
+
+    tracker = _BeginTrackingEngine()
+
+    with pytest.raises(TypeError, match="positional"):
+        apply_plan(  # type: ignore[call-arg,misc]
+            plan,
+            evaluation,
+            admission,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+    with pytest.raises(TypeError, match="admission"):
+        apply_plan(  # type: ignore[call-arg]
+            plan,
+            evaluation,
+            admission=admission,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+    with pytest.raises(TypeError, match="apply_admission"):
+        apply_plan(  # type: ignore[call-arg]
+            plan,
+            evaluation,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            clock=lambda: now,
+        )
+    with pytest.raises(TypeError, match="now"):
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            engine=tracker,  # type: ignore[arg-type]
+            now=now,  # type: ignore[call-arg]
+        )
+
+    assert tracker.begin_calls == 0
 
 
 def test_a_failing_dry_run_append_is_not_reported_as_a_second_failure() -> None:
@@ -1567,10 +1624,10 @@ def test_entry_expiry_swallows_a_failing_recovery_lookup_and_refuses(
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=admission.expires_at + timedelta(seconds=1),
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
             run_id="unit-entry-expiry-lookup-error",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
@@ -1610,10 +1667,10 @@ def test_consumed_recovery_propagates_a_failing_lookup_without_apply_failed(
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id=f"unit-consumed-lookup-error-{trigger}",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
@@ -1636,7 +1693,11 @@ def test_serialization_or_in_transaction_expiry_propagates_a_failing_lookup_with
     engine = _RecoveryEngine()
     lookup_boom = RuntimeError("recovery lookup unavailable")
     engine.lookup_error = lookup_boom
-    clock = None
+
+    def _fixed_clock() -> datetime:
+        return now
+
+    clock: Callable[[], datetime] = _fixed_clock
     if trigger == "serialization_failure":
         engine.fail_record_serialization_for.add(admission.admission_id)
     else:
@@ -1661,10 +1722,9 @@ def test_serialization_or_in_transaction_expiry_propagates_a_failing_lookup_with
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
             clock=clock,
             run_id=f"unit-{trigger}-lookup-error",
             audit_sink=_ListSink(),
@@ -1700,10 +1760,9 @@ def test_in_transaction_expiry_without_committed_result_reraises_without_apply_f
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
             clock=clock,
             run_id="unit-in-txn-expiry-no-row",
             audit_sink=_ListSink(),
@@ -1741,10 +1800,10 @@ def test_mutation_integrity_error_is_not_treated_as_consumption_and_emits_apply_
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=now,
+            clock=lambda: now,
             run_id="unit-mutation-integrity-error",
             audit_sink=_ListSink(),
             resolver=_MatchingTargetResolver(),
@@ -1765,10 +1824,10 @@ def test_recovered_apply_skips_supplementary_jsonl_export() -> None:
     apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-recover-no-export-first",
         audit_sink=_NoopAuditSink(),
         resolver=_MatchingTargetResolver(),
@@ -1783,10 +1842,10 @@ def test_recovered_apply_skips_supplementary_jsonl_export() -> None:
     recovered = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=now,
+        clock=lambda: now,
         run_id="unit-recover-no-export-second",
         audit_sink=_ListSink(),
         resolver=_MatchingTargetResolver(),

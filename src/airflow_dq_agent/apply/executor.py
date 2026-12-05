@@ -410,14 +410,13 @@ def dry_run_plan(
 def apply_plan(
     plan: RemediationPlan,
     evaluation: EvalReport,
-    admission: ApplyAdmission,
     *,
+    apply_admission: ApplyAdmission,
     report: QualitySuiteReport,
     binding: WarehouseBinding | None = None,
     engine: Engine | None = None,
     dsn: str | None = None,
     run_id: str | None = None,
-    now: datetime | None = None,
     audit_sink: _AuditEventSink | None = None,
     resolver: TargetSetRechecker | None = None,
     audit_trail: LineageAppender | None = None,
@@ -425,10 +424,12 @@ def apply_plan(
 ) -> ApplyResult:
     """Recheck a whole-plan admission, lock targets, and mutate only matching rows.
 
-    The apply path never accepts a candidate proposal.  It validates the immutable
-    admission first, then recomputes each controlled target set in the same database
-    transaction that performs all mutation statements.  A timestamp sampled before that
-    transaction does not authorize a later write.
+    The apply path requires a keyword-only `apply_admission` and never accepts a candidate
+    proposal. It validates the immutable admission first, then recomputes each controlled target
+    set in the same database transaction that performs all mutation statements. Both entry-time
+    checks and in-transaction deadline arming read `clock` (never a static pre-transaction `now`
+    timestamp), and time spent arming PostgreSQL timeouts is rechecked before starting each
+    guarded statement.
 
     `resolver` rechecks target sets and defaults to a PostgreSQL resolver over the resolved
     binding. `audit_trail` receives the authoritative lineage event written outside the apply
@@ -436,10 +437,10 @@ def apply_plan(
     receives only the supplementary export after a committed apply.
     """
     _require_one_warehouse_source("apply_plan", binding=binding, engine=engine, dsn=dsn)
-    authorize_apply(plan, evaluation, admission, report=report)
+    authorize_apply(plan, evaluation, apply_admission, report=report)
     resolved_binding = _resolve_binding(binding=binding, engine=engine, dsn=dsn)
     _require_warehouse_environment(
-        plan, admission=admission, binding=resolved_binding, refusing="apply"
+        plan, admission=apply_admission, binding=resolved_binding, refusing="apply"
     )
     resolved_run_id = run_id or uuid4().hex
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
@@ -451,7 +452,7 @@ def apply_plan(
         run_id=resolved_run_id,
         dry_run=False,
         plan_id=plan.plan_id,
-        admission_id=admission.admission_id,
+        admission_id=apply_admission.admission_id,
     )
 
     def _run_apply_body(
@@ -475,12 +476,12 @@ def apply_plan(
                 )
             )
         result.fingerprint = _result_fingerprint(
-            plan, admission, resolved_run_id, False, result.steps
+            plan, apply_admission, resolved_run_id, False, result.steps
         )
         event = apply_result_event(
             plan,
             evaluation,
-            admission,
+            apply_admission,
             result_id=result.apply_result_id,
             result_fingerprint=result.fingerprint,
             dry_run=False,
@@ -490,7 +491,11 @@ def apply_plan(
         arm_deadline()
         try:
             _record_apply_result(
-                connection, event=event, result=result, plan=plan, admission=admission
+                connection,
+                event=event,
+                result=result,
+                plan=plan,
+                admission=apply_admission,
             )
         except IntegrityError as exc:
             raise AdmissionConsumedError(
@@ -500,24 +505,23 @@ def apply_plan(
 
     outcome = admitted_transaction(
         resolved_binding.engine,
-        admission,
-        authorize=lambda: authorize_apply(plan, evaluation, admission, report=report),
+        apply_admission,
+        authorize=lambda: authorize_apply(plan, evaluation, apply_admission, report=report),
         run=_run_apply_body,
         recover=lambda record: _ApplyOutcome(
-            result=_rebuild_committed_result(record, plan=plan, admission=admission),
+            result=_rebuild_committed_result(record, plan=plan, admission=apply_admission),
             event=None,
         ),
         on_failure=lambda: _emit_apply_failed(
             plan,
             evaluation,
-            admission,
+            apply_admission,
             result=result,
             resolved_run_id=resolved_run_id,
             dry_run=False,
             trail=trail,
         ),
         clock=clock,
-        now=now,
     )
     if outcome.event is not None:
         sink: _AuditEventSink = audit_sink if audit_sink is not None else JsonlAuditSink()

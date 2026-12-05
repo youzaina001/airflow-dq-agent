@@ -126,8 +126,8 @@ def test_source_lock_held_past_admission_lifetime_does_not_mutate(
         ).scalar_one()
         assert select_allowed is True
 
-    # Frozen clock: the armed bound is 2s, while `now` is still an hour out.
-    # A pre-transaction sample must not stretch the PostgreSQL wait to that hour.
+    # Frozen clock: the armed PostgreSQL deadline bound is 2s, so holding the
+    # table lock beyond the lifetime times out before any mutation.
     def clock() -> datetime:
         return admission.expires_at - timedelta(milliseconds=2000)  # type: ignore[union-attr]
 
@@ -199,12 +199,11 @@ def test_source_lock_held_past_admission_lifetime_does_not_mutate(
         result = apply_plan(
             plan,  # type: ignore[arg-type]
             evaluation,  # type: ignore[arg-type]
-            admission,  # type: ignore[arg-type]
+            apply_admission=admission,  # type: ignore[arg-type]
             report=report,  # type: ignore[arg-type]
             dsn=credentials.apply_dsn,
             run_id=run_id,
             clock=clock,
-            now=admission.expires_at - timedelta(hours=1),  # type: ignore[union-attr]
         )
     except Exception as exc:
         error = exc
@@ -265,7 +264,7 @@ def test_expired_retry_of_committed_admission_returns_original_result(
     first = apply_plan(
         plan,  # type: ignore[arg-type]
         evaluation,  # type: ignore[arg-type]
-        admission,  # type: ignore[arg-type]
+        apply_admission=admission,  # type: ignore[arg-type]
         report=report,  # type: ignore[arg-type]
         dsn=credentials.apply_dsn,
         run_id="expiry-committed-first",
@@ -285,11 +284,11 @@ def test_expired_retry_of_committed_admission_returns_original_result(
     second = apply_plan(
         plan,  # type: ignore[arg-type]
         evaluation,  # type: ignore[arg-type]
-        admission,  # type: ignore[arg-type]
+        apply_admission=admission,  # type: ignore[arg-type]
         report=report,  # type: ignore[arg-type]
         dsn=credentials.apply_dsn,
         run_id="expiry-committed-second",
-        now=admission.expires_at + timedelta(seconds=1),  # type: ignore[union-attr]
+        clock=lambda: admission.expires_at + timedelta(seconds=1),  # type: ignore[union-attr]
     )
 
     assert second.apply_result_id == first.apply_result_id

@@ -298,10 +298,10 @@ def test_apply_plan_refuses_mismatched_environment_before_connecting() -> None:
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             binding=WarehouseBinding(other),  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-binding-mismatch",
         )
 
@@ -411,21 +411,21 @@ def test_apply_plan_refuses_more_than_one_warehouse_source() -> None:
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             binding=binding,
             engine=make_engine(dsn),
-            now=NOW,
+            clock=lambda: NOW,
         )
     with pytest.raises(ValueError, match="one of binding, engine, or dsn"):
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             binding=binding,
             dsn=dsn,
-            now=NOW,
+            clock=lambda: NOW,
         )
 
 

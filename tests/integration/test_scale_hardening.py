@@ -225,7 +225,7 @@ def test_postgres_bounded_target_set_blocks_over_cap_and_apply_fails_closed_on_g
             apply_plan(
                 plan,
                 evaluation,
-                admission,
+                apply_admission=admission,
                 report=report,
                 engine=engine,
                 run_id="scale-hardening-apply",

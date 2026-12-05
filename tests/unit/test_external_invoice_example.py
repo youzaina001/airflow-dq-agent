@@ -544,7 +544,8 @@ def test_example_apply_task_mutates_through_apply_plan_with_the_admission(
 
     assert len(calls) == 1
     args, kwargs = calls[0]
-    assert args[2] == admission
+    assert len(args) == 2
+    assert kwargs["apply_admission"] == admission
     assert len(engines) == 1
     assert engines[0].dsn == module.settings.apply_dsn
     assert "dq_apply_login" in str(engines[0].dsn)

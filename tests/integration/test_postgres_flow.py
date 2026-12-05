@@ -150,7 +150,7 @@ def test_seed_suite_dry_run_and_copy_quarantine(
     applied = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,
         run_id="integration-apply",

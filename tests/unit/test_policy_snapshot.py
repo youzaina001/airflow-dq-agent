@@ -248,7 +248,13 @@ def test_referenced_contract_drift_blocks_already_issued_admission(
     _drift_table_contract(monkeypatch, "dim_product", "drifted_ref_col")
 
     with pytest.raises(PermissionError, match="policy snapshot drifted") as refused:
-        apply_plan(plan, evaluation, admission, report=report, now=NOW)
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            clock=lambda: NOW,
+        )
     _assert_safe_refusal(refused.value)
 
 

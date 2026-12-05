@@ -301,10 +301,10 @@ def test_admission_and_apply_refuse_column_and_target_set_tamper(
         apply_plan(
             tampered,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-tamper",
             resolver=_ParamsDerivedTargetResolver(),
         )
@@ -600,10 +600,10 @@ def test_apply_refuses_plan_and_evaluation_tampers(
         apply_plan(
             tampered_plan,
             tampered_evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             resolver=_ParamsDerivedTargetResolver(),
         )
     _assert_refusal_is_safe(refused.value)
@@ -630,10 +630,10 @@ def test_apply_refuses_decision_link_and_expiry_tampers(
             apply_plan(
                 plan,
                 evaluation,
-                tampered,
+                apply_admission=tampered,
                 report=report,
                 engine=engine,  # type: ignore[arg-type]
-                now=NOW,
+                clock=lambda: NOW,
                 resolver=_ParamsDerivedTargetResolver(),
             )
         _assert_refusal_is_safe(refused.value)
@@ -657,10 +657,10 @@ def test_apply_refuses_rewritten_admission_id(
         apply_plan(
             plan,
             evaluation,
-            tampered,
+            apply_admission=tampered,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-forged-admission-id",
             resolver=_ParamsDerivedTargetResolver(),
         )
@@ -698,10 +698,10 @@ def test_admission_and_apply_refuse_rewritten_evaluation_id(
         apply_plan(
             plan,
             tampered,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-forged-evaluation-id",
             resolver=_ParamsDerivedTargetResolver(),
         )
@@ -737,10 +737,10 @@ def test_admission_and_apply_refuse_rewritten_plan_id(
         apply_plan(
             tampered,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-forged-plan-id",
             resolver=_ParamsDerivedTargetResolver(),
         )
@@ -1006,10 +1006,10 @@ def test_apply_refuses_mutation_when_apply_connection_is_a_different_warehouse_e
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
             engine=engine,  # type: ignore[arg-type]
-            now=NOW,
+            clock=lambda: NOW,
             run_id="unit-warehouse-mismatch",
             resolver=_MatchingTargetResolver(),
         )
@@ -1044,10 +1044,10 @@ def test_compile_binds_warehouse_identity_from_target_resolver_when_unspecified(
     result = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=NOW,
+        clock=lambda: NOW,
         run_id="unit-warehouse-resolver-bind",
         resolver=_MatchingTargetResolver(),
     )
@@ -1096,10 +1096,10 @@ def test_apply_accepts_same_warehouse_environment_with_a_different_connection_ro
     result = apply_plan(
         plan,
         evaluation,
-        admission,
+        apply_admission=admission,
         report=report,
         engine=engine,  # type: ignore[arg-type]
-        now=NOW,
+        clock=lambda: NOW,
         run_id="unit-warehouse-role",
         resolver=_MatchingTargetResolver(),
     )

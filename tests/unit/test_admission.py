@@ -2,6 +2,7 @@ import ast
 import inspect
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -480,14 +481,14 @@ def test_audited_approval_of_the_shown_review_receives_time_bounded_apply_admiss
         apply_plan(
             plan,
             evaluation,
-            admission,
+            apply_admission=admission,
             report=report,
-            now=admission.expires_at + timedelta(seconds=1),
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
         )
 
     # Mutation without an admission is not a runtime refusal any more: the
     # admission is a required argument, so the call cannot be written.
-    with pytest.raises(TypeError, match="admission"):
+    with pytest.raises(TypeError, match="apply_admission"):
         apply_plan(plan, evaluation, report=report)  # type: ignore[call-arg]
 
 
@@ -617,7 +618,7 @@ def test_policy_drift_blocks_mutation_before_a_database_connection(
     monkeypatch.setitem(CHECK_SPECS, check_id, spec.model_copy(update={"description": "drift"}))
 
     with pytest.raises(PermissionError, match="policy snapshot drifted"):
-        apply_plan(plan, evaluation, admission, report=report)
+        apply_plan(plan, evaluation, apply_admission=admission, report=report)
 
 
 def test_audited_reject_rewritten_to_approve_cannot_create_apply_admission() -> None:
@@ -1063,7 +1064,7 @@ def test_admitted_transaction_consumed_precheck_runs_no_body_and_recovers() -> N
         run=run,
         recover=recover,
         on_failure=on_failure,
-        now=now,
+        clock=lambda: now,
     )
 
     assert outcome == "recovered"
@@ -1106,7 +1107,7 @@ def test_admitted_transaction_body_consumed_error_recovers_in_fresh_read_only_tr
         run=run,
         recover=lambda record: (seen_records.append(record), "recovered")[1],
         on_failure=on_failure,
-        now=now,
+        clock=lambda: now,
     )
 
     assert outcome == "recovered"
@@ -1156,7 +1157,7 @@ def test_admitted_transaction_entry_expiry_recovers_read_only_without_opening_wr
         run=run,
         recover=lambda record: (seen_records.append(record), "recovered")[1],
         on_failure=on_failure,
-        now=admission.expires_at + timedelta(seconds=1),
+        clock=lambda: admission.expires_at + timedelta(seconds=1),
     )
 
     assert outcome == "recovered"
@@ -1197,7 +1198,7 @@ def test_admitted_transaction_entry_expiry_without_row_raises_expired_error() ->
             run=run,
             recover=lambda _record: "recovered",
             on_failure=on_failure,
-            now=admission.expires_at + timedelta(seconds=1),
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
         )
 
     assert body_calls == 0
@@ -1236,7 +1237,7 @@ def test_admitted_transaction_entry_expiry_swallows_lookup_error_and_logs_warnin
             run=run,
             recover=lambda _record: "recovered",
             on_failure=on_failure,
-            now=admission.expires_at + timedelta(seconds=1),
+            clock=lambda: admission.expires_at + timedelta(seconds=1),
         )
 
     assert "expired-admission recovery lookup failed" in caplog.text
@@ -1306,7 +1307,7 @@ def test_admitted_transaction_commit_serialization_failure_recovers_or_reports_u
         run=lambda _conn, _arm: "fresh",
         recover=lambda record: f"recovered:{record.run_id}",
         on_failure=on_failure,
-        now=now,
+        clock=lambda: now,
     )
     assert recovered == "recovered:run-winner"
     assert failures == 0
@@ -1329,7 +1330,7 @@ def test_admitted_transaction_commit_serialization_failure_recovers_or_reports_u
             run=lambda _conn, _arm: "fresh",
             recover=lambda _record: "recovered",
             on_failure=on_failure,
-            now=now,
+            clock=lambda: now,
         )
 
     assert raised.value.__cause__ is commit_err
@@ -1367,7 +1368,7 @@ def test_admitted_transaction_consumed_without_row_raises_chained_permission_err
             run=run,
             recover=lambda _record: "recovered",
             on_failure=on_failure,
-            now=now,
+            clock=lambda: now,
         )
 
     assert isinstance(raised.value.__cause__, AdmissionConsumedError)
@@ -1386,7 +1387,11 @@ def test_admitted_transaction_propagates_lookup_error_for_in_transaction_trigger
     engine = _LifecycleEngine()
     lookup_boom = RuntimeError("recovery read failed")
     engine.lookup_error = lookup_boom
-    clock = None
+
+    def _fixed_clock() -> datetime:
+        return now
+
+    clock: Callable[[], datetime] = _fixed_clock
     failures = 0
 
     if trigger == "consumed_precheck":
@@ -1421,7 +1426,6 @@ def test_admitted_transaction_propagates_lookup_error_for_in_transaction_trigger
             recover=lambda _record: "recovered",
             on_failure=on_failure,
             clock=clock,
-            now=now,
         )
 
     assert raised.value is lookup_boom
@@ -1470,7 +1474,7 @@ def test_admitted_transaction_calls_on_failure_only_for_non_trigger_errors(
             run=run,
             recover=lambda _record: "recovered",
             on_failure=on_failure,
-            now=now,
+            clock=lambda: now,
         )
 
     assert raised.value is exc
@@ -1491,3 +1495,22 @@ def test_admission_module_does_not_import_apply() -> None:
     }
     apply_imports = {name for name in imported if name.startswith("airflow_dq_agent.apply")}
     assert apply_imports == set()
+
+
+def test_admitted_transaction_requires_clock_and_rejects_static_now_parameter() -> None:
+    now = datetime(2026, 8, 30, 12, 0, tzinfo=UTC)
+    _plan, admission = _issued_admission(now)
+    engine = _LifecycleEngine()
+
+    assert "now" not in inspect.signature(admitted_transaction).parameters
+    with pytest.raises(TypeError, match="now"):
+        admitted_transaction(
+            engine,  # type: ignore[arg-type]
+            admission,
+            authorize=lambda: None,
+            run=lambda _conn, _arm: "fresh",
+            recover=lambda _record: "recovered",
+            on_failure=lambda: None,
+            now=now,  # type: ignore[call-arg]
+        )
+    assert engine.transactions == []

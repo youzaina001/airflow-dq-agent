@@ -363,10 +363,10 @@ def observe(mode: Mode, case: Case, monkeypatch: pytest.MonkeyPatch) -> tuple[st
             apply_plan(
                 case.plan,
                 case.evaluation,
-                case.admission,
+                apply_admission=case.admission,
                 report=case.report,
                 dsn=UNCONSTRUCTIBLE_DSN,
-                now=case.now,
+                clock=lambda: case.now,
             )
         else:
             dry_run_plan(
