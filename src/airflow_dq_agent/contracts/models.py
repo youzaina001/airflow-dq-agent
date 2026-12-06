@@ -278,6 +278,13 @@ class EvalReport(BaseModel):
         return self.score_map().get(name)
 
 
+ActionEffectKind = Literal[
+    "none",
+    "quarantine_copy",
+    "source_update",
+]
+
+
 TargetMembership = Literal[
     "all_failed_rows",
     "duplicate_extras_keep_min_pk",
@@ -292,6 +299,11 @@ class ApprovalReviewItem(BaseModel):
 
     action_id: str = Field(min_length=1)
     table: str = Field(min_length=1)
+    column: str | None = None
+    fill_value: str | bool | int | float | None = None
+    effect_kind: ActionEffectKind = "none"
+    effect: str = ""
+    reversibility: str = ""
     evidence_check_ids: list[str] = Field(min_length=1)
     target_count: int = Field(ge=0)
     target_fingerprint: str = Field(min_length=1)

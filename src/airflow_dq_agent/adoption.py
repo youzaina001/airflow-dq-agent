@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,15 @@ _DDL_PATH = Path(__file__).with_name("demo") / "ddl.sql"
 READ_LOGIN = "dq_read_login"
 AUDIT_LOGIN = "dq_audit_login"
 APPLY_LOGIN = "dq_apply_login"
+
+NULL_FILL_PATIENT_TABLE = "dim_patient"
+NULL_FILL_PATIENT_CHECK_ID = "dim_patient.sex.completeness"
+NULL_FILL_PATIENT_COLUMN = "sex"
+NULL_FILL_PATIENT_VALUE = "U"
+NULL_FILL_TARGET_PATIENT_SKS = (501, 504)
+NULL_FILL_UNCHANGED_PATIENT_SKS = (500, 502, 503)
+NULL_FILL_ROLE = "dq_null_fill_apply"
+NULL_FILL_APPLY_LOGIN = "dq_null_fill_apply_login"
 
 
 @dataclass(frozen=True)
@@ -162,3 +172,247 @@ def provision_restricted_logins(admin_dsn: str) -> RestrictedCredentials:
         audit_dsn=login_dsn(admin_dsn, user=AUDIT_LOGIN, password=passwords[AUDIT_LOGIN]),
         apply_dsn=login_dsn(admin_dsn, user=APPLY_LOGIN, password=passwords[APPLY_LOGIN]),
     )
+
+
+def register_null_fill_patient_sex() -> None:
+    """Register the opted-in dim_patient.sex completeness null_fill Check Policy."""
+    expected_policy = CheckPolicy(
+        action_id="null_fill",
+        parameters={"fill_value": NULL_FILL_PATIENT_VALUE},
+    )
+    if NULL_FILL_PATIENT_TABLE not in TABLE_CONTRACTS:
+        register_contract(
+            TableContract(
+                table=NULL_FILL_PATIENT_TABLE,
+                grain="one row per patient_sk",
+                description="Synthetic subjects for opted-in governed null_fill remediation.",
+                primary_key=["patient_sk"],
+                columns=[
+                    ColumnContract(name="patient_sk", dtype="int64", unique=True),
+                    ColumnContract(name="subject_id", dtype="utf8", unique=True),
+                    ColumnContract(name="site_sk", dtype="int64"),
+                    ColumnContract(
+                        name="sex",
+                        dtype="utf8",
+                        nullable=True,
+                        allowed_values=["M", "F", "U"],
+                    ),
+                    ColumnContract(name="birth_year", dtype="int64"),
+                    ColumnContract(name="enrolled_on", dtype="date"),
+                ],
+            )
+        )
+    existing = CHECK_SPECS.get(NULL_FILL_PATIENT_CHECK_ID)
+    if existing is None:
+        register_check(
+            CheckSpec(
+                check_id=NULL_FILL_PATIENT_CHECK_ID,
+                table=NULL_FILL_PATIENT_TABLE,
+                column=NULL_FILL_PATIENT_COLUMN,
+                dimension=Dimension.COMPLETENESS,
+                description="sex must be present",
+                policies=[expected_policy],
+            )
+        )
+    elif existing.policies != [expected_policy]:
+        raise ValueError(
+            f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with a different Check Policy"
+        )
+
+
+def seed_null_fill_patient_sex(dsn: str) -> None:
+    """Seed disposable warehouse.dim_patient and warehouse.dim_site rows for null_fill proofs."""
+    engine = make_engine(dsn)
+    site_rows: list[dict[str, Any]] = [
+        {"site_sk": 1, "site_id": "SITE-001", "country": "US", "region": "Northeast"},
+        {"site_sk": 2, "site_id": "SITE-002", "country": "DE", "region": "Bavaria"},
+    ]
+    patient_rows: list[dict[str, Any]] = [
+        {
+            "patient_sk": 500,
+            "subject_id": "SUBJ-0500",
+            "site_sk": 1,
+            "sex": "M",
+            "birth_year": 1982,
+            "enrolled_on": date(2025, 1, 10),
+        },
+        {
+            "patient_sk": 501,
+            "subject_id": "SUBJ-0501",
+            "site_sk": 1,
+            "sex": None,
+            "birth_year": 1985,
+            "enrolled_on": date(2025, 1, 11),
+        },
+        {
+            "patient_sk": 502,
+            "subject_id": "SUBJ-0502",
+            "site_sk": 2,
+            "sex": "F",
+            "birth_year": 1979,
+            "enrolled_on": date(2025, 1, 12),
+        },
+        {
+            "patient_sk": 503,
+            "subject_id": "SUBJ-0503",
+            "site_sk": 2,
+            "sex": "U",
+            "birth_year": 1991,
+            "enrolled_on": date(2025, 1, 13),
+        },
+        {
+            "patient_sk": 504,
+            "subject_id": "SUBJ-0504",
+            "site_sk": 1,
+            "sex": None,
+            "birth_year": 1988,
+            "enrolled_on": date(2025, 1, 14),
+        },
+    ]
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE SCHEMA IF NOT EXISTS warehouse"))
+            connection.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS warehouse.dim_site (
+                        site_sk         BIGINT PRIMARY KEY,
+                        site_id         TEXT NOT NULL,
+                        country         TEXT NOT NULL,
+                        region          TEXT NOT NULL
+                    )
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE TABLE IF NOT EXISTS warehouse.dim_patient (
+                        patient_sk      BIGINT PRIMARY KEY,
+                        subject_id      TEXT NOT NULL,
+                        site_sk         BIGINT NOT NULL,
+                        sex             TEXT,
+                        birth_year      INTEGER NOT NULL,
+                        enrolled_on     DATE NOT NULL
+                    )
+                    """
+                )
+            )
+            connection.execute(text("TRUNCATE warehouse.dim_patient, warehouse.dim_site"))
+            connection.execute(
+                text(
+                    "INSERT INTO warehouse.dim_site (site_sk, site_id, country, region) "
+                    "VALUES (:site_sk, :site_id, :country, :region)"
+                ),
+                site_rows,
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO warehouse.dim_patient "
+                    "(patient_sk, subject_id, site_sk, sex, birth_year, enrolled_on) "
+                    "VALUES (:patient_sk, :subject_id, :site_sk, :sex, :birth_year, :enrolled_on)"
+                ),
+                patient_rows,
+            )
+            connection.execute(
+                text(
+                    "GRANT SELECT ON warehouse.dim_patient, warehouse.dim_site TO dq_read, dq_apply"
+                )
+            )
+            connection.execute(
+                text(
+                    "REVOKE INSERT, UPDATE, DELETE ON warehouse.dim_patient, warehouse.dim_site "
+                    "FROM dq_read, dq_apply"
+                )
+            )
+    finally:
+        engine.dispose()
+
+
+def provision_null_fill_apply_login(admin_dsn: str) -> str:
+    """Create a separate least-privilege login for opted-in dim_patient.sex null_fill.
+
+    Default dq_apply remains quarantine-only. This login is non-superuser, is not a
+    member of dq_apply, and receives only column-level SELECT (patient_sk, sex) and
+    UPDATE (sex) on warehouse.dim_patient plus EXECUTE on the SECURITY DEFINER
+    apply-audit functions.
+    """
+    engine = make_engine(admin_dsn)
+    database = (make_url(admin_dsn).database or "warehouse").replace('"', '""')
+    password = secrets.token_hex(8)
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    f"""
+                    DO $null_fill_roles$
+                    BEGIN
+                      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{NULL_FILL_ROLE}') THEN
+                        CREATE ROLE {NULL_FILL_ROLE} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                      END IF;
+                      IF NOT EXISTS (
+                        SELECT 1 FROM pg_roles WHERE rolname = '{NULL_FILL_APPLY_LOGIN}'
+                      ) THEN
+                        CREATE ROLE {NULL_FILL_APPLY_LOGIN}
+                          LOGIN PASSWORD '{password}' INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                      ELSE
+                        ALTER ROLE {NULL_FILL_APPLY_LOGIN}
+                          WITH LOGIN PASSWORD '{password}' INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                      END IF;
+                    END
+                    $null_fill_roles$;
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE dq_read, dq_audit, dq_apply FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON ALL TABLES IN SCHEMA warehouse "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON ALL TABLES IN SCHEMA dq "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA dq "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(f'GRANT CONNECT ON DATABASE "{database}" TO {NULL_FILL_APPLY_LOGIN}')
+            )
+            connection.execute(text(f"GRANT USAGE ON SCHEMA warehouse, dq TO {NULL_FILL_ROLE}"))
+            connection.execute(
+                text(
+                    f"GRANT SELECT (patient_sk, sex), UPDATE (sex) "
+                    f"ON TABLE warehouse.dim_patient TO {NULL_FILL_ROLE}"
+                )
+            )
+            connection.execute(
+                text(
+                    "GRANT EXECUTE ON FUNCTION dq.record_apply_result("
+                    "TEXT, TEXT, JSONB, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, TEXT, INTEGER"
+                    f") TO {NULL_FILL_ROLE}"
+                )
+            )
+            connection.execute(
+                text(f"GRANT EXECUTE ON FUNCTION dq.admission_consumed(TEXT) TO {NULL_FILL_ROLE}")
+            )
+            connection.execute(
+                text(
+                    f"GRANT EXECUTE ON FUNCTION dq.committed_apply_result(TEXT) TO {NULL_FILL_ROLE}"
+                )
+            )
+            connection.execute(text(f"GRANT {NULL_FILL_ROLE} TO {NULL_FILL_APPLY_LOGIN}"))
+    finally:
+        engine.dispose()
+    return login_dsn(admin_dsn, user=NULL_FILL_APPLY_LOGIN, password=password)
