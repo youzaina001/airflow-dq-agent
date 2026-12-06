@@ -1060,15 +1060,21 @@ def test_provision_null_fill_apply_login_never_leaks_password_in_sql_or_errors(
 
 
 @pytest.mark.parametrize(
-    "raw_value",
-    [9007199254740993, 2**63 + 1, 10**400],
+    ("raw_value", "reason"),
+    [
+        (9007199254740993, "exactly"),
+        (2**63 + 1, "exactly"),
+        (10**400, "outside the float64 range"),
+    ],
 )
-def test_null_fill_rejects_float_fill_values_the_bind_would_change(raw_value: int) -> None:
+def test_null_fill_rejects_float_fill_values_the_bind_would_change(
+    raw_value: int, reason: str
+) -> None:
     action = get_governed_action("null_fill")
     errors = action.validate_params(
         "fact_orders", {"column": "total_amount", "fill_value": raw_value}
     )
-    assert any("exactly" in err for err in errors), errors
+    assert any(reason in err for err in errors), errors
     spec = CheckSpec(
         check_id="fact_orders.total_amount.lossy_fill",
         table="fact_orders",
@@ -1077,7 +1083,7 @@ def test_null_fill_rejects_float_fill_values_the_bind_would_change(raw_value: in
         description="lossy fill_value must not register",
         policies=[CheckPolicy(action_id="null_fill", parameters={"fill_value": raw_value})],
     )
-    with pytest.raises(ValueError, match="exactly"):
+    with pytest.raises(ValueError, match=reason):
         register_check(spec)
     assert spec.check_id not in CHECK_SPECS
 
@@ -1152,3 +1158,5 @@ def test_null_fill_docs_cover_pending_approvals_and_the_required_login() -> None
     assert "re-run" in doc.lower() and "fresh review" in doc
     assert "APPLY_DSN" in doc and "dq_null_fill_apply_login" in doc
     assert "disposable" in doc and "TRUNCATE" in doc
+    assert "SECURITY DEFINER" in doc and "CREATE on the database" in doc
+    assert "`dags/`" in doc and "`traces/`" in doc and "`.env`" in doc

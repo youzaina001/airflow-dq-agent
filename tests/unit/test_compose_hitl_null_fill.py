@@ -21,6 +21,8 @@ _FAKE_DOCKER = (
     "args = sys.argv[1:]\n"
     "with Path(os.environ['PROOF_COMMANDS']).open('a') as log:\n"
     "    log.write(json.dumps(args) + '\\n')\n"
+    "if args[:1] in (['ps'], ['volume']) and os.environ.get('PROOF_DOCKER_DOWN') == '1':\n"
+    "    sys.exit(1)\n"
     "if args[:1] in (['ps'], ['volume']) and os.environ.get('PROOF_EXISTING') == '1':\n"
     "    print('leftover')\n"
     "if args[:1] == ['compose'] and 'up' in args:\n"
@@ -134,6 +136,14 @@ def test_proof_refuses_to_reuse_a_project_with_leftover_resources(tmp_path: Path
     assert completed.returncode != 0
     assert not any(call[:1] == ["compose"] for call in calls)
     assert "already has containers or volumes" in completed.stderr
+
+
+def test_proof_refuses_to_start_when_docker_cannot_list_the_project(tmp_path: Path) -> None:
+    completed, calls = _run(tmp_path, PROOF_DOCKER_DOWN="1")
+
+    assert completed.returncode != 0
+    assert not any(call[:1] == ["compose"] for call in calls)
+    assert "cannot list" in completed.stderr
 
 
 def test_proof_passes_database_credentials_by_environment_name_only() -> None:

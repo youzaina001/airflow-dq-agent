@@ -1723,3 +1723,102 @@ def test_null_fill_login_identity_and_inherited_privileges_fail_closed(
         for engine in engines:
             engine.dispose()
         owner.dispose()
+
+
+@pytest.mark.parametrize(
+    ("grant", "revoke", "violation"),
+    [
+        (
+            "GRANT CREATE ON SCHEMA dq TO PUBLIC",
+            "REVOKE CREATE ON SCHEMA dq FROM PUBLIC",
+            "create on schema dq",
+        ),
+        (
+            "CREATE SCHEMA dq_stray AUTHORIZATION dq_null_fill_apply",
+            "DROP SCHEMA IF EXISTS dq_stray CASCADE",
+            "owns schema dq_stray",
+        ),
+        (
+            "CREATE FUNCTION warehouse.stray_wipe() RETURNS void LANGUAGE sql "
+            "SECURITY DEFINER AS 'DELETE FROM warehouse.dim_site'",
+            "DROP FUNCTION IF EXISTS warehouse.stray_wipe()",
+            "security definer function warehouse.stray_wipe()",
+        ),
+        (
+            'GRANT CREATE ON DATABASE "{database}" TO PUBLIC',
+            'REVOKE CREATE ON DATABASE "{database}" FROM PUBLIC',
+            "create on database",
+        ),
+    ],
+    ids=["schema-create-public", "schema-owner", "security-definer", "database-create-public"],
+)
+def test_null_fill_privilege_check_covers_schemas_databases_and_definer_functions(
+    required_warehouse_dsn: str,
+    isolated_null_fill_catalog: None,
+    grant: str,
+    revoke: str,
+    violation: str,
+) -> None:
+    """Code review of ccbe0eb: write paths outside table grants must also fail closed."""
+    from airflow_dq_agent.adoption import (
+        NullFillCredentialError,
+        provision_null_fill_apply_login,
+        verify_null_fill_apply_identity,
+    )
+
+    _restricted, null_fill_dsn = _provision_null_fill_env(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
+    apply_engine = make_engine(null_fill_dsn)
+    with owner.connect() as conn:
+        database = str(conn.execute(text("SELECT current_database()")).scalar_one())
+    try:
+        verify_null_fill_apply_identity(apply_engine)
+        with owner.begin() as conn:
+            conn.execute(text(grant.format(database=database)))
+        with pytest.raises(NullFillCredentialError, match=re.escape(violation)):
+            verify_null_fill_apply_identity(apply_engine)
+        with pytest.raises(NullFillCredentialError, match=re.escape(violation)):
+            provision_null_fill_apply_login(required_warehouse_dsn)
+    finally:
+        with owner.begin() as conn:
+            conn.execute(text(revoke.format(database=database)))
+        apply_engine.dispose()
+        owner.dispose()
+
+
+def test_null_fill_provisioning_strips_database_create_from_its_roles(
+    required_warehouse_dsn: str,
+    isolated_null_fill_catalog: None,
+) -> None:
+    """A database CREATE grant held by the null_fill roles is revoked, not just refused."""
+    from airflow_dq_agent.adoption import (
+        NULL_FILL_APPLY_LOGIN,
+        NULL_FILL_ROLE,
+        provision_null_fill_apply_login,
+        verify_null_fill_apply_identity,
+    )
+
+    _provision_null_fill_env(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
+    with owner.connect() as conn:
+        database = str(conn.execute(text("SELECT current_database()")).scalar_one())
+    with owner.begin() as conn:
+        conn.execute(
+            text(
+                f'GRANT CREATE ON DATABASE "{database}" TO {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}'
+            )
+        )
+    rotated = make_engine(provision_null_fill_apply_login(required_warehouse_dsn))
+    try:
+        verify_null_fill_apply_identity(rotated)
+        with owner.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT has_database_privilege(:login, current_database(), 'CREATE')"),
+                    {"login": NULL_FILL_APPLY_LOGIN},
+                ).scalar_one()
+                is False
+            )
+    finally:
+        rotated.dispose()
+        owner.dispose()

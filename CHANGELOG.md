@@ -4,6 +4,12 @@
 
 ### Changed
 
+- **Breaking:** Every `ApprovalReview` item now carries `column`,
+  `fill_value`, `effect_kind`, `effect`, and `reversibility`, which changes the
+  review fingerprint that apply admission recomputes. An approval recorded
+  before the upgrade, for any action, is refused at admission and applies
+  nothing. Finish or reject pending approvals before deploying, then re-run the
+  DAGs for a fresh review (see `docs/null-fill-policy.md`) (#10).
 - **Breaking:** Split `apply_plan` into `dry_run_plan` and `apply_plan` (both
   exported from `airflow_dq_agent.apply`). Removed the `dry_run: bool` flag,
   removed `now` in favor of `clock` on both `apply_plan` and
@@ -36,6 +42,16 @@
 
 ### Added
 
+- Governed, opted-in `null_fill` remediation for disposable
+  `warehouse.dim_patient.sex` rows, with whole-plan human approval of the exact
+  typed value and target set, and an example DAG
+  (`examples/dq_null_fill_patient_sex.py`). The DAG applies only through
+  `APPLY_DSN` connected as `dq_null_fill_apply_login`, with no fallback to
+  `WAREHOUSE_DSN`. `provision_null_fill_apply_login` creates that login, and
+  `verify_null_fill_apply_identity` with `NullFillCredentialError` refuses any
+  other identity or any wider write path. `make compose-hitl-null-fill` runs the
+  Airflow proof in its own disposable Compose project. See
+  `docs/null-fill-policy.md` (#10).
 - Pure, connection-free `AuthorizationGate` in
   `airflow_dq_agent.planning.authorization` (`authorize_admission`,
   `authorize_apply`, `authorize_dry_run`, and `AdmissionGrant`) preserving

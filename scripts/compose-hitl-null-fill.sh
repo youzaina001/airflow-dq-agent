@@ -16,8 +16,12 @@ if [[ ! "$PROJECT" =~ ^dq-null-fill-proof-[a-z0-9][a-z0-9-]*$ ]]; then
   echo "refusing Compose project '$PROJECT': the null_fill proof owns only dq-null-fill-proof-* projects" >&2
   exit 2
 fi
-if [[ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" \
-  || -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]]; then
+if ! existing_containers="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" \
+  || ! existing_volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")"; then
+  echo "refusing Compose project '$PROJECT': cannot list its containers or volumes" >&2
+  exit 2
+fi
+if [[ -n "$existing_containers" || -n "$existing_volumes" ]]; then
   echo "refusing Compose project '$PROJECT': it already has containers or volumes" >&2
   exit 2
 fi

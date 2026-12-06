@@ -49,7 +49,7 @@ class ColumnContract(BaseModel):
             try:
                 return float(value)
             except OverflowError as exc:
-                raise ValueError(f"{label} cannot be represented exactly as float64") from exc
+                raise ValueError(f"{label} is outside the float64 range") from exc
         if dtype == "utf8":
             if not isinstance(value, str):
                 raise ValueError(f"{label} requires a utf8 value")
