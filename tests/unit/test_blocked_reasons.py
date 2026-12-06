@@ -12,9 +12,11 @@ from airflow_dq_agent.contracts import (
     RemediationPlan,
     TargetSet,
 )
+from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
 from airflow_dq_agent.contracts.models import CheckResult, QualitySuiteReport
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.planning import compile_remediation_plan
+from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy, CheckSpec
 from airflow_dq_agent.traces.lineage import plan_event
 
 UNKNOWN_CHECK_REASON = "unknown check is not in the quality catalog"
@@ -24,6 +26,10 @@ TARGET_RESOLUTION_REASON = "remediation target set could not be resolved"
 TARGET_LIMIT_EXCEEDED_REASON = "remediation target set exceeded configured row safety cap"
 GENERIC_UNAVAILABLE_REASON = "candidate action is unavailable under the controlled policy"
 OMITTED_COVERAGE_REASON = "candidate proposal omitted failed-check coverage"
+OVERLAPPING_EVIDENCE_REASON = "overlapping candidate actions share quality evidence"
+REPEATED_EVIDENCE_REASON = "candidate action repeats quality evidence"
+DUPLICATE_STEP_REASON = "conflicting candidate actions target the same remediation step"
+OVERLAPPING_TARGET_KEYS_REASON = "overlapping remediation target sets share primary keys"
 
 _FORBIDDEN_LINEAGE_TOKENS = ("sample_failures", "9001", "SHIPPPED", "prompt")
 _HEX_IDENTIFIER = re.compile(r"\b[0-9a-fA-F]{32,}\b")
@@ -208,3 +214,164 @@ def test_compiler_blocks_when_target_set_exceeds_safety_cap() -> None:
     assert plan.blocked_reasons == [TARGET_LIMIT_EXCEEDED_REASON]
     assert TARGET_RESOLUTION_REASON not in plan.blocked_reasons
     _assert_sample_free_blocked_lineage(plan, TARGET_LIMIT_EXCEEDED_REASON)
+
+
+def test_compiler_blocks_overlapping_and_repeated_evidence_with_sample_free_lineage() -> None:
+    one_failure_report, failed = _one_failure_report()
+    evidence = QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+
+    overlapping = compile_remediation_plan(
+        one_failure_report,
+        Proposal(
+            summary="Two actions sharing one check.",
+            root_cause_hypothesis="A required total was omitted.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence],
+                    rationale="First item.",
+                ),
+                CandidateAction(
+                    action_id="no_op_alert",
+                    evidence=[evidence],
+                    rationale="Second item.",
+                ),
+            ],
+            confidence=0.2,
+        ),
+        target_sets=_NoTargetLookup(),
+    )
+    _assert_sample_free_blocked_lineage(overlapping, OVERLAPPING_EVIDENCE_REASON)
+
+    repeated = compile_remediation_plan(
+        one_failure_report,
+        Proposal(
+            summary="One action repeating one check.",
+            root_cause_hypothesis="A required total was omitted.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence, evidence],
+                    rationale="Repeated item.",
+                ),
+            ],
+            confidence=0.2,
+        ),
+        target_sets=_NoTargetLookup(),
+    )
+    _assert_sample_free_blocked_lineage(repeated, REPEATED_EVIDENCE_REASON)
+
+
+def test_compiler_blocks_duplicate_step_and_pk_overlap_with_sample_free_lineage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = seeded_failure_report()
+    nulls = report.get("fact_orders.total_amount.completeness")
+    invalids = report.get("fact_orders.status.validity")
+    assert nulls is not None and invalids is not None
+
+    alias_id = "fact_orders.total_amount.completeness_alias"
+    monkeypatch.setitem(
+        CHECK_SPECS,
+        alias_id,
+        CheckSpec(
+            check_id=alias_id,
+            table="fact_orders",
+            column="total_amount",
+            dimension=nulls.dimension,
+            description="alias completeness check",
+            policies=[CheckPolicy(action_id="quarantine_nulls")],
+        ),
+    )
+    alias_result = nulls.model_copy(update={"check_id": alias_id})
+    alias_report = report.model_copy(update={"checks": [nulls, alias_result]})
+
+    class _SimpleTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            return TargetSet(count=2, fingerprint="targets:step")
+
+    duplicate_step_plan = compile_remediation_plan(
+        alias_report,
+        Proposal(
+            summary="Two distinct checks map to the same controlled step.",
+            root_cause_hypothesis="Alias check duplicates target step.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=nulls.check_id, contract_id=nulls.contract_id)
+                    ],
+                    rationale="Primary.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=alias_id, contract_id=alias_result.contract_id)
+                    ],
+                    rationale="Alias.",
+                ),
+            ],
+            confidence=0.2,
+        ),
+        target_sets=_SimpleTargets(),
+    )
+    _assert_sample_free_blocked_lineage(duplicate_step_plan, DUPLICATE_STEP_REASON)
+
+    class _OverlappingKeyTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **kwargs: object) -> TargetSet:
+            target_set, _ = self.resolve_with_keys(**kwargs)
+            return target_set
+
+        def resolve_with_keys(
+            self, *, check_id: str, table: str, **_: object
+        ) -> tuple[TargetSet, frozenset[tuple[object, ...]]]:
+            rows = [(9001,), (9999,)] if check_id == nulls.check_id else [(9101,), (9999,)]
+            return (
+                TargetSet(
+                    count=len(rows),
+                    fingerprint=canonical_fingerprint({"table": table, "primary_keys": rows}),
+                ),
+                frozenset(rows),
+            )
+
+    overlap_report = report.model_copy(update={"checks": [nulls, invalids]})
+    pk_overlap_plan = compile_remediation_plan(
+        overlap_report,
+        Proposal(
+            summary="Two actions on fact_orders share a failing row.",
+            root_cause_hypothesis="One order failed two checks.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=nulls.check_id, contract_id=nulls.contract_id)
+                    ],
+                    rationale="Nulls.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_invalids",
+                    evidence=[
+                        QualityEvidence(
+                            check_id=invalids.check_id, contract_id=invalids.contract_id
+                        )
+                    ],
+                    rationale="Invalids.",
+                ),
+            ],
+            confidence=0.2,
+        ),
+        target_sets=_OverlappingKeyTargets(),
+    )
+    _assert_sample_free_blocked_lineage(pk_overlap_plan, OVERLAPPING_TARGET_KEYS_REASON)
+    event_json = _HEX_IDENTIFIER.sub(
+        "",
+        json.dumps(
+            plan_event(pk_overlap_plan, "quality-report-predecessor").model_dump(mode="json")
+        ),
+    )
+    assert "9999" not in event_json
+    assert "9999" not in _HEX_IDENTIFIER.sub("", pk_overlap_plan.model_dump_json())

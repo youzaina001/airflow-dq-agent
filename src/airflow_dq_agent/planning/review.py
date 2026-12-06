@@ -13,7 +13,22 @@ from airflow_dq_agent.contracts.models import (
     EvalReport,
     ExecutablePlanItem,
     RemediationPlan,
+    TargetMembership,
 )
+
+_TARGET_MEMBERSHIP_LABELS: dict[TargetMembership, str] = {
+    "all_failed_rows": "all failing rows (matches suite violation membership)",
+    "duplicate_extras_keep_min_pk": (
+        "duplicate extras only (keeps MIN(pk); suite violation membership "
+        "includes every row in each duplicate group)"
+    ),
+    "no_row_targets": "no row targets (non-mutating action)",
+}
+
+
+def target_membership_label(membership: TargetMembership) -> str:
+    """Return the canonical human-readable description for a target membership rule."""
+    return _TARGET_MEMBERSHIP_LABELS[membership]
 
 
 def _ttl_hours(ttl: timedelta) -> float:
@@ -51,6 +66,7 @@ def build_approval_review(
                 evidence_check_ids=[evidence.check_id for evidence in item.evidence],
                 target_count=item.target_set.count,
                 target_fingerprint=item.target_set.fingerprint,
+                target_membership=action.target_membership,
                 mutates=action.mutates,
                 reversible=action.metadata.reversible,
             )
@@ -114,6 +130,7 @@ def render_approval_review_body(review: ApprovalReview) -> str:
             "  Remediation Target Set "
             f"count={item.target_count} fingerprint={item.target_fingerprint}"
         )
+        lines.append(f"  Target membership: {target_membership_label(item.target_membership)}")
     lines.extend(
         [
             "",

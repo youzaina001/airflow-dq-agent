@@ -278,6 +278,13 @@ class EvalReport(BaseModel):
         return self.score_map().get(name)
 
 
+TargetMembership = Literal[
+    "all_failed_rows",
+    "duplicate_extras_keep_min_pk",
+    "no_row_targets",
+]
+
+
 class ApprovalReviewItem(BaseModel):
     """One executable item as shown for whole-plan review; never carries row values."""
 
@@ -288,6 +295,7 @@ class ApprovalReviewItem(BaseModel):
     evidence_check_ids: list[str] = Field(min_length=1)
     target_count: int = Field(ge=0)
     target_fingerprint: str = Field(min_length=1)
+    target_membership: TargetMembership = "all_failed_rows"
     mutates: bool
     reversible: bool
 

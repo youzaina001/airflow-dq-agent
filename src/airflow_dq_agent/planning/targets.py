@@ -75,13 +75,36 @@ class PostgresTargetSetResolver:
         params: dict[str, object],
     ) -> TargetSet:
         """Return the exact current controlled target summary for plan compilation."""
+        target_set, _ = self.resolve_with_keys(
+            report_run_id=report_run_id,
+            check_id=check_id,
+            action_id=action_id,
+            table=table,
+            params=params,
+        )
+        return target_set
+
+    def resolve_with_keys(
+        self,
+        *,
+        report_run_id: str,
+        check_id: str,
+        action_id: str,
+        table: str,
+        params: dict[str, object],
+    ) -> tuple[TargetSet, frozenset[tuple[Any, ...]]]:
+        """Return the target summary and transient PK tuples for compile-time overlap checks.
+
+        Callers must discard the returned key tuples immediately after overlap detection;
+        raw primary keys never enter durable models, plans, reviews, or audit events.
+        """
         del report_run_id, check_id
         cap = self._max_target_rows
         rendered = get_governed_action(action_id).render(
             table=table, params=params, run_id="target-set", target_row_limit=cap + 1
         )
         with self._binding.engine.connect() as connection:
-            return self._select(
+            return self._select_with_keys(
                 connection, rendered.target_sql, rendered.target_params, table, max_rows=cap
             )
 
@@ -103,6 +126,41 @@ class PostgresTargetSetResolver:
         )
 
     @staticmethod
+    def _fetch_target_rows(
+        connection: Connection,
+        target_sql: str | None,
+        params: dict[str, Any],
+        table: str,
+        *,
+        max_rows: int,
+    ) -> list[tuple[Any, ...]]:
+        if target_sql is None:
+            return []
+        rows = [tuple(row) for row in connection.execute(text(target_sql), params)]
+        if len(rows) > max_rows:
+            raise TargetSetLimitExceededError(
+                f"target set for {table} exceeded safety cap of {max_rows} rows"
+            )
+        return rows
+
+    @staticmethod
+    def _select_with_keys(
+        connection: Connection,
+        target_sql: str | None,
+        params: dict[str, Any],
+        table: str,
+        *,
+        max_rows: int,
+    ) -> tuple[TargetSet, frozenset[tuple[Any, ...]]]:
+        rows = PostgresTargetSetResolver._fetch_target_rows(
+            connection, target_sql, params, table, max_rows=max_rows
+        )
+        return (
+            TargetSet(count=len(rows), fingerprint=_fingerprint_target_rows(table, rows)),
+            frozenset(rows),
+        )
+
+    @staticmethod
     def _select(
         connection: Connection,
         target_sql: str | None,
@@ -111,11 +169,7 @@ class PostgresTargetSetResolver:
         *,
         max_rows: int,
     ) -> TargetSet:
-        if target_sql is None:
-            return TargetSet(count=0, fingerprint=_fingerprint_target_rows(table, []))
-        rows = [tuple(row) for row in connection.execute(text(target_sql), params)]
-        if len(rows) > max_rows:
-            raise TargetSetLimitExceededError(
-                f"target set for {table} exceeded safety cap of {max_rows} rows"
-            )
+        rows = PostgresTargetSetResolver._fetch_target_rows(
+            connection, target_sql, params, table, max_rows=max_rows
+        )
         return TargetSet(count=len(rows), fingerprint=_fingerprint_target_rows(table, rows))

@@ -247,11 +247,9 @@ def verify_executable_params(
             f"Refusing {refusing}: quality report does not belong to this remediation plan"
         )
     report_failures = check_policy.failed_checks_by_id(report)
-    covered: set[str] = set()
+    executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
     seen_identities: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
-    for item in plan.items:
-        if not isinstance(item, ExecutablePlanItem):
-            continue
+    for item in executable:
         identity = (
             item.action_id,
             tuple(sorted((evidence.check_id, evidence.contract_id) for evidence in item.evidence)),
@@ -261,6 +259,19 @@ def verify_executable_params(
                 f"Refusing {refusing}: duplicate executable action and quality evidence"
             )
         seen_identities.add(identity)
+    seen_checks: set[str] = set()
+    for item in executable:
+        item_checks = {evidence.check_id for evidence in item.evidence}
+        if item_checks & seen_checks:
+            raise PermissionError(
+                f"Refusing {refusing}: overlapping executable items share quality evidence"
+            )
+        seen_checks.update(item_checks)
+    for item in executable:
+        if len(item.evidence) != len({evidence.check_id for evidence in item.evidence}):
+            raise PermissionError(f"Refusing {refusing}: executable item repeats quality evidence")
+    covered: set[str] = set()
+    for item in executable:
         try:
             justification = check_policy.justify_action(
                 action_id=item.action_id,

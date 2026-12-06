@@ -40,7 +40,7 @@ from airflow_dq_agent.planning.admission import (
 from airflow_dq_agent.planning.authorization import _refuse_conflicting_plan_items
 from airflow_dq_agent.planning.integrity import plan_payload_fingerprint
 from airflow_dq_agent.planning.review import build_approval_review
-from airflow_dq_agent.quality.registry import CHECK_SPECS
+from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy
 from airflow_dq_agent.traces import InMemoryAuditRepository, PostgresAuditRepository
 from airflow_dq_agent.traces.lineage import decision_event, quality_report_event, review_event
 
@@ -749,8 +749,30 @@ def test_conflict_guard_refuses_items_sharing_quality_evidence() -> None:
         _refuse_conflicting_plan_items(plan.model_copy(update={"items": [*executable, twin]}))
 
 
-def test_shared_quality_evidence_is_refused_before_apply_admission() -> None:
-    """Two non-identical items that cite one failed check are overlapping, not duplicates."""
+def _rehashed_plan_with_items(
+    plan: RemediationPlan, items: list[ExecutablePlanItem]
+) -> RemediationPlan:
+    updated = plan.model_copy(
+        update={"items": tuple(items), "blocked": False, "blocked_reasons": []}
+    )
+    policy_fingerprint = current_policy_fingerprint(updated)
+    return updated.model_copy(
+        update={
+            "policy_fingerprint": policy_fingerprint,
+            "fingerprint": plan_payload_fingerprint(
+                plan_id=updated.plan_id,
+                quality_run_id=updated.quality_run_id,
+                candidate_fingerprint=updated.candidate_fingerprint,
+                policy_fingerprint=policy_fingerprint,
+                warehouse_environment_id=updated.warehouse_environment_id,
+                items=updated.items,
+            ),
+        }
+    )
+
+
+def test_compiler_blocks_repeated_and_shared_quality_evidence_before_admission() -> None:
+    """Overlapping items citing one failed check are blocked during compilation."""
     report = seeded_failure_report()
     failed = report.get("fact_orders.total_amount.completeness")
     assert failed is not None
@@ -778,23 +800,146 @@ def test_shared_quality_evidence_is_refused_before_apply_admission() -> None:
         ),
         target_sets=_TargetSets(),
     )
-    executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
-    assert plan.blocked is False
-    assert len(executable) == 2
-    assert executable[0].evidence != executable[1].evidence
-    assert {item.evidence[0].check_id for item in executable} == {failed.check_id}
+    assert plan.blocked is True
+    assert plan.blocked_reasons == [
+        "overlapping candidate actions share quality evidence",
+        "overlapping candidate actions share quality evidence",
+    ]
     evaluation = evaluate_plan(plan)
-    assert evaluation.passed
+    assert evaluation.passed is False
     decision, repository = _bound_approval(plan, evaluation)
+
+    with pytest.raises(PermissionError, match="blocked") as refused:
+        create_apply_admission(
+            plan, evaluation, decision, report=scoped, audit_repository=repository
+        )
+    _assert_refusal_is_safe(refused.value)
+
+
+def test_shared_quality_evidence_is_refused_before_apply_admission() -> None:
+    """Defense in depth: a rehashed tampered plan carrying shared evidence is still refused."""
+    plan, _, scoped = _evaluated_plan()
+    original = plan.items[0]
+    assert isinstance(original, ExecutablePlanItem)
+    evidence = original.evidence[0]
+    overlapping = original.model_copy(
+        update={"item_id": "candidate-1", "evidence": (evidence, evidence)}
+    )
+    tampered = _rehashed_plan_with_items(plan, [original, overlapping])
+    evaluation = evaluate_plan(tampered)
+    assert not tampered.blocked
+    assert evaluation.passed
+    decision, repository = _bound_approval(tampered, evaluation)
 
     with pytest.raises(
         PermissionError, match="overlapping executable items share quality evidence"
     ) as refused:
         create_apply_admission(
-            plan, evaluation, decision, report=scoped, audit_repository=repository
+            tampered, evaluation, decision, report=scoped, audit_repository=repository
         )
     _assert_refusal_is_safe(refused.value)
     assert "duplicate executable" not in str(refused.value)
+
+
+def test_single_item_repeated_quality_evidence_is_refused_before_apply_admission() -> None:
+    """Defense in depth: one tampered item repeating evidence is refused at admission and guard."""
+    plan, _, scoped = _evaluated_plan()
+    original = plan.items[0]
+    assert isinstance(original, ExecutablePlanItem)
+    evidence = original.evidence[0]
+    repeated = original.model_copy(update={"evidence": (evidence, evidence)})
+    tampered = _rehashed_plan_with_items(plan, [repeated])
+
+    with pytest.raises(PermissionError, match="executable item repeats quality evidence"):
+        _refuse_conflicting_plan_items(tampered)
+
+    evaluation = evaluate_plan(tampered)
+    assert evaluation.passed
+    decision, repository = _bound_approval(tampered, evaluation)
+
+    with pytest.raises(
+        PermissionError, match="executable item repeats quality evidence"
+    ) as refused:
+        create_apply_admission(
+            tampered, evaluation, decision, report=scoped, audit_repository=repository
+        )
+    _assert_refusal_is_safe(refused.value)
+    assert "overlapping executable items" not in str(refused.value)
+
+
+def test_cross_table_source_mutation_on_referenced_table_is_refused_before_admission(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source-mutating action on a parent table conflicts with orphan checks referencing it."""
+    sex_check_id = "dim_patient.sex.completeness"
+    orphans_check_id = "fact_visits.patient_sk.referential_integrity"
+    sex_spec = CHECK_SPECS[sex_check_id]
+    monkeypatch.setitem(
+        CHECK_SPECS,
+        sex_check_id,
+        sex_spec.model_copy(
+            update={
+                "policies": [
+                    *sex_spec.policies,
+                    CheckPolicy(action_id="null_fill", parameters={"fill_value": "U"}),
+                ]
+            }
+        ),
+    )
+
+    for actions in (
+        (("null_fill", sex_check_id), ("quarantine_orphans", orphans_check_id)),
+        (("quarantine_orphans", orphans_check_id), ("null_fill", sex_check_id)),
+    ):
+        plan, evaluation, report = _evaluated_plan(actions)
+        assert not plan.blocked
+        assert evaluation.passed
+        with pytest.raises(
+            PermissionError,
+            match="Refusing admission: conflicting source mutation on a referenced table",
+        ):
+            _refuse_conflicting_plan_items(plan)
+
+        decision, repository = _bound_approval(plan, evaluation)
+        with pytest.raises(
+            PermissionError,
+            match="Refusing admission: conflicting source mutation on a referenced table",
+        ) as refused:
+            create_apply_admission(
+                plan, evaluation, decision, report=report, audit_repository=repository
+            )
+        _assert_refusal_is_safe(refused.value)
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        (
+            ("quarantine_nulls", "fact_orders.total_amount.completeness"),
+            ("quarantine_invalids", "dim_customer.email.validity"),
+        ),
+        (
+            ("quarantine_invalids", "dim_customer.email.validity"),
+            ("schema_drift_ticket", "dim_customer.schema_drift"),
+        ),
+        (
+            ("quarantine_nulls", "dim_patient.sex.completeness"),
+            ("quarantine_orphans", "fact_visits.patient_sk.referential_integrity"),
+        ),
+    ],
+)
+def test_non_overlapping_multi_table_and_non_mutating_plans_are_admitted(
+    actions: tuple[tuple[str, str], ...],
+) -> None:
+    plan, evaluation, report = _evaluated_plan(actions)
+    assert not plan.blocked
+    assert evaluation.passed
+    decision, repository = _bound_approval(plan, evaluation)
+    admission = create_apply_admission(
+        plan, evaluation, decision, report=report, audit_repository=repository
+    )
+    assert admission.plan_id == plan.plan_id
+    assert admission.plan_fingerprint == plan.fingerprint
 
 
 class _LifecycleConnection:

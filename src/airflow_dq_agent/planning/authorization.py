@@ -37,6 +37,7 @@ from airflow_dq_agent.planning.integrity import (
     verify_report_integrity,
 )
 from airflow_dq_agent.planning.policy_snapshot import verify_policy_snapshot
+from airflow_dq_agent.quality.registry import get_check_spec
 
 _ADMISSION = "admission"
 _APPLY = "apply"
@@ -144,8 +145,6 @@ def _admission_has_not_expired(request: _AdmissionRequest) -> None:
 def _refuse_conflicting_plan_items(plan: RemediationPlan) -> None:
     executable = [item for item in plan.items if isinstance(item, ExecutablePlanItem)]
     seen_identities: set[tuple[str, str, tuple[str, ...]]] = set()
-    evidence_checks: set[str] = set()
-    mutating_tables: set[str] = set()
     for item in executable:
         identity = (
             item.action_id,
@@ -157,18 +156,42 @@ def _refuse_conflicting_plan_items(plan: RemediationPlan) -> None:
                 "Refusing admission: duplicate executable items in the remediation plan"
             )
         seen_identities.add(identity)
-        for evidence in item.evidence:
-            if evidence.check_id in evidence_checks:
-                raise PermissionError(
-                    "Refusing admission: overlapping executable items share quality evidence"
-                )
-            evidence_checks.add(evidence.check_id)
-        if get_governed_action(item.action_id).mutates:
+    evidence_checks: set[str] = set()
+    for item in executable:
+        item_checks = {evidence.check_id for evidence in item.evidence}
+        if item_checks & evidence_checks:
+            raise PermissionError(
+                "Refusing admission: overlapping executable items share quality evidence"
+            )
+        evidence_checks.update(item_checks)
+    for item in executable:
+        if len(item.evidence) != len({evidence.check_id for evidence in item.evidence}):
+            raise PermissionError("Refusing admission: executable item repeats quality evidence")
+    mutating_tables: set[str] = set()
+    source_mutating_tables: dict[str, int] = {}
+    referenced_by_item: list[tuple[int, set[str]]] = []
+    for idx, item in enumerate(executable):
+        action = get_governed_action(item.action_id)
+        if action.mutates:
             if item.table in mutating_tables:
                 raise PermissionError(
                     "Refusing admission: conflicting mutating actions on the same table"
                 )
             mutating_tables.add(item.table)
+        if action.mutates_source:
+            source_mutating_tables[item.table] = idx
+        refs = {
+            table
+            for evidence in item.evidence
+            for table in action.referenced_tables(get_check_spec(evidence.check_id))
+        }
+        if refs:
+            referenced_by_item.append((idx, refs))
+    for idx, refs in referenced_by_item:
+        if any(source_mutating_tables.get(ref_table) not in (None, idx) for ref_table in refs):
+            raise PermissionError(
+                "Refusing admission: conflicting source mutation on a referenced table"
+            )
 
 
 def _items_do_not_conflict(request: _AdmissionRequest) -> None:

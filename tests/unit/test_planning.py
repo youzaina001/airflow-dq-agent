@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from airflow_dq_agent.action_definitions import get_governed_action
@@ -12,14 +14,19 @@ from airflow_dq_agent.contracts import (
     QualitySuiteReport,
     TargetSet,
 )
-from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
-from airflow_dq_agent.contracts.models import CheckStatus
+from airflow_dq_agent.contracts.fingerprints import (
+    canonical_fingerprint,
+    report_payload_fingerprint,
+)
+from airflow_dq_agent.contracts.models import CheckStatus, NonExecutablePlanItem
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.evals import evaluate_plan, evaluate_proposal
 from airflow_dq_agent.planning import compile_remediation_plan
 from airflow_dq_agent.planning.admission import create_apply_admission
 from airflow_dq_agent.planning.integrity import plan_payload_fingerprint, verify_executable_params
-from airflow_dq_agent.quality.registry import get_check_spec
+from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy, CheckSpec, get_check_spec
+
+_HEX_IDENTIFIER = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
 
 class _TargetSets:
@@ -371,3 +378,436 @@ def test_verify_executable_params_refuses_duplicate_action_and_evidence() -> Non
 
     with pytest.raises(PermissionError, match="duplicate"):
         verify_executable_params(tampered, report=scoped_report, refusing="admission")
+
+
+def test_compiler_refuses_repeated_evidence_across_items_without_target_lookup() -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    scoped_report = report.model_copy(update={"checks": [failed]})
+    evidence = QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+
+    class NoTargetLookup:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            raise AssertionError("overlapping actions must not resolve targets")
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Quarantine null amounts via overlapping evidence lists.",
+            root_cause_hypothesis="A required amount was omitted.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence],
+                    rationale="First item.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence, evidence],
+                    rationale="Second overlapping item.",
+                ),
+            ],
+            confidence=0.9,
+        ),
+        target_sets=NoTargetLookup(),
+    )
+
+    assert plan.blocked is True
+    assert [item.kind for item in plan.items] == ["non_executable", "non_executable"]
+    assert plan.blocked_reasons == [
+        "overlapping candidate actions share quality evidence",
+        "overlapping candidate actions share quality evidence",
+    ]
+    assert evaluate_plan(plan).passed is False
+
+
+def test_compiler_refuses_single_item_repeated_evidence_without_target_lookup() -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    scoped_report = report.model_copy(update={"checks": [failed]})
+    evidence = QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+
+    class NoTargetLookup:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            raise AssertionError("repeated-evidence action must not resolve targets")
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Repeat the same evidence twice inside one action.",
+            root_cause_hypothesis="A required amount was omitted.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence, evidence],
+                    rationale="Repeated check reference.",
+                )
+            ],
+            confidence=0.9,
+        ),
+        target_sets=NoTargetLookup(),
+    )
+
+    assert plan.blocked is True
+    assert [item.kind for item in plan.items] == ["non_executable"]
+    assert plan.blocked_reasons == ["candidate action repeats quality evidence"]
+    assert evaluate_plan(plan).passed is False
+
+
+@pytest.mark.parametrize("second_action", ["no_op_alert", "null_fill"])
+def test_compiler_refuses_different_actions_citing_same_check(
+    second_action: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    spec = get_check_spec(failed.check_id)
+    if second_action == "null_fill":
+        monkeypatch.setitem(
+            CHECK_SPECS,
+            failed.check_id,
+            spec.model_copy(
+                update={
+                    "policies": [
+                        *spec.policies,
+                        CheckPolicy(action_id="null_fill", parameters={"fill_value": 0.0}),
+                    ]
+                }
+            ),
+        )
+    scoped_report = report.model_copy(update={"checks": [failed]})
+    evidence = QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+
+    class NoTargetLookup:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            raise AssertionError("overlapping actions must not resolve targets")
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Two different actions citing the same failed check.",
+            root_cause_hypothesis="A required amount was omitted.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence],
+                    rationale="Quarantine null rows.",
+                ),
+                CandidateAction(
+                    action_id=second_action,
+                    evidence=[evidence],
+                    rationale="Second action on the same check.",
+                ),
+            ],
+            confidence=0.9,
+        ),
+        target_sets=NoTargetLookup(),
+    )
+
+    assert plan.blocked is True
+    assert [item.kind for item in plan.items] == ["non_executable", "non_executable"]
+    assert plan.blocked_reasons == [
+        "overlapping candidate actions share quality evidence",
+        "overlapping candidate actions share quality evidence",
+    ]
+
+
+def test_compiler_refuses_partial_evidence_overlap() -> None:
+    report = seeded_failure_report()
+    first = report.get("fact_orders.total_amount.completeness")
+    second = report.get("fact_orders.status.validity")
+    assert first is not None and second is not None
+    scoped_report = report.model_copy(update={"checks": [first, second]})
+    e1 = QualityEvidence(check_id=first.check_id, contract_id=first.contract_id)
+    e2 = QualityEvidence(check_id=second.check_id, contract_id=second.contract_id)
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Partially overlapping evidence lists.",
+            root_cause_hypothesis="Two checks failed on fact_orders.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[e1],
+                    rationale="Handle check 1.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_invalids",
+                    evidence=[e1, e2],
+                    rationale="Cite check 1 again alongside check 2.",
+                ),
+            ],
+            confidence=0.9,
+        ),
+        target_sets=_TargetSets(),
+    )
+
+    assert plan.blocked is True
+    assert [item.kind for item in plan.items] == ["non_executable", "non_executable"]
+    assert plan.blocked_reasons == [
+        "overlapping candidate actions share quality evidence",
+        "overlapping candidate actions share quality evidence",
+    ]
+
+
+def test_compiler_refuses_duplicate_controlled_remediation_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = seeded_failure_report()
+    primary = report.get("fact_orders.total_amount.completeness")
+    assert primary is not None
+    alias_id = "fact_orders.total_amount.completeness_alias"
+    alias_spec = CheckSpec(
+        check_id=alias_id,
+        table="fact_orders",
+        column="total_amount",
+        dimension=primary.dimension,
+        description="duplicate completeness rule on total_amount",
+        policies=[CheckPolicy(action_id="quarantine_nulls")],
+    )
+    monkeypatch.setitem(CHECK_SPECS, alias_id, alias_spec)
+    alias_result = primary.model_copy(update={"check_id": alias_id})
+    scoped_report = report.model_copy(update={"checks": [primary, alias_result]})
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Two distinct checks compile to the same controlled quarantine step.",
+            root_cause_hypothesis="Duplicate check definitions cover the same column.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=primary.check_id, contract_id=primary.contract_id)
+                    ],
+                    rationale="First completeness check.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=alias_id, contract_id=alias_result.contract_id)
+                    ],
+                    rationale="Alias completeness check.",
+                ),
+            ],
+            confidence=0.9,
+        ),
+        target_sets=_TargetSets(),
+    )
+
+    assert plan.blocked is True
+    assert [item.kind for item in plan.items] == ["non_executable", "non_executable"]
+    assert plan.blocked_reasons == [
+        "conflicting candidate actions target the same remediation step",
+        "conflicting candidate actions target the same remediation step",
+    ]
+    assert evaluate_plan(plan).passed is False
+
+
+def test_compiler_refuses_overlapping_target_primary_keys_without_leaking_keys() -> None:
+    report = seeded_failure_report()
+    nulls = report.get("fact_orders.total_amount.completeness")
+    invalids = report.get("fact_orders.status.validity")
+    drift = report.get("dim_customer.schema_drift")
+    assert nulls is not None and invalids is not None and drift is not None
+    scoped_report = report.model_copy(update={"checks": [nulls, invalids, drift]})
+
+    class _KeyAwareTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **kwargs: object) -> TargetSet:
+            target_set, _ = self.resolve_with_keys(**kwargs)
+            return target_set
+
+        def resolve_with_keys(
+            self, *, check_id: str, table: str, **_: object
+        ) -> tuple[TargetSet, frozenset[tuple[object, ...]]]:
+            by_check: dict[str, list[tuple[object, ...]]] = {
+                nulls.check_id: [(9001,), (9999,)],
+                invalids.check_id: [(9101,), (9999,)],
+                drift.check_id: [],
+            }
+            rows = by_check[check_id]
+            return (
+                TargetSet(
+                    count=len(rows),
+                    fingerprint=canonical_fingerprint({"table": table, "primary_keys": rows}),
+                ),
+                frozenset(rows),
+            )
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Quarantine overlapping rows on fact_orders and open a drift ticket.",
+            root_cause_hypothesis="Order 9999 failed both checks.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=nulls.check_id, contract_id=nulls.contract_id)
+                    ],
+                    rationale="Quarantine null amounts.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_invalids",
+                    evidence=[
+                        QualityEvidence(
+                            check_id=invalids.check_id, contract_id=invalids.contract_id
+                        )
+                    ],
+                    rationale="Quarantine invalid statuses.",
+                ),
+                CandidateAction(
+                    action_id="schema_drift_ticket",
+                    evidence=[
+                        QualityEvidence(check_id=drift.check_id, contract_id=drift.contract_id)
+                    ],
+                    rationale="Open a drift ticket.",
+                ),
+            ],
+            confidence=0.9,
+        ),
+        target_sets=_KeyAwareTargets(),
+    )
+
+    assert plan.blocked is True
+    assert isinstance(plan.items[0], NonExecutablePlanItem)
+    assert isinstance(plan.items[1], NonExecutablePlanItem)
+    assert isinstance(plan.items[2], ExecutablePlanItem)
+    assert plan.items[0].reason == "overlapping remediation target sets share primary keys"
+    assert plan.items[1].reason == "overlapping remediation target sets share primary keys"
+    assert plan.blocked_reasons == [
+        "overlapping remediation target sets share primary keys",
+        "overlapping remediation target sets share primary keys",
+    ]
+    dumped = _HEX_IDENTIFIER.sub("", plan.model_dump_json())
+    assert "9999" not in dumped
+    assert "9001" not in dumped
+    assert "9101" not in dumped
+    assert evaluate_plan(plan).passed is False
+
+
+def test_compiler_allows_disjoint_same_table_targets_with_key_aware_resolver() -> None:
+    report = seeded_failure_report()
+    nulls = report.get("fact_orders.total_amount.completeness")
+    invalids = report.get("fact_orders.status.validity")
+    assert nulls is not None and invalids is not None
+    scoped_report = report.model_copy(update={"checks": [nulls, invalids]})
+
+    class _DisjointKeyAwareTargets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **kwargs: object) -> TargetSet:
+            target_set, _ = self.resolve_with_keys(**kwargs)
+            return target_set
+
+        def resolve_with_keys(
+            self, *, check_id: str, table: str, **_: object
+        ) -> tuple[TargetSet, frozenset[tuple[object, ...]]]:
+            rows = [(9001,)] if check_id == nulls.check_id else [(9101,)]
+            return (
+                TargetSet(
+                    count=len(rows),
+                    fingerprint=canonical_fingerprint({"table": table, "primary_keys": rows}),
+                ),
+                frozenset(rows),
+            )
+
+    plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Disjoint mutating targets on fact_orders for shadow review.",
+            root_cause_hypothesis="Distinct orders failed two checks.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[
+                        QualityEvidence(check_id=nulls.check_id, contract_id=nulls.contract_id)
+                    ],
+                    rationale="Quarantine null amounts.",
+                ),
+                CandidateAction(
+                    action_id="quarantine_invalids",
+                    evidence=[
+                        QualityEvidence(
+                            check_id=invalids.check_id, contract_id=invalids.contract_id
+                        )
+                    ],
+                    rationale="Quarantine invalid statuses.",
+                ),
+            ],
+            confidence=0.9,
+        ),
+        target_sets=_DisjointKeyAwareTargets(),
+    )
+
+    assert plan.blocked is False
+    assert [item.kind for item in plan.items] == ["executable", "executable"]
+    assert evaluate_plan(plan).passed is True
+
+
+def test_verify_executable_params_refuses_overlapping_and_repeated_evidence() -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    assert failed is not None
+    scoped_report = report.model_copy(update={"checks": [failed]})
+    evidence = QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+    base_plan = compile_remediation_plan(
+        scoped_report,
+        Proposal(
+            summary="Quarantine failed rows.",
+            root_cause_hypothesis="A required value was omitted.",
+            candidate_actions=[
+                CandidateAction(
+                    action_id="quarantine_nulls",
+                    evidence=[evidence],
+                    rationale="Preserve source rows for review.",
+                )
+            ],
+            confidence=0.9,
+        ),
+        target_sets=_TargetSets(),
+    )
+    original = base_plan.items[0]
+    assert isinstance(original, ExecutablePlanItem)
+    repeated_item = original.model_copy(
+        update={"item_id": "candidate-1", "evidence": (evidence, evidence)}
+    )
+
+    def _with_items(items: list[ExecutablePlanItem]):
+        return base_plan.model_copy(
+            update={
+                "items": tuple(items),
+                "fingerprint": plan_payload_fingerprint(
+                    plan_id=base_plan.plan_id,
+                    quality_run_id=base_plan.quality_run_id,
+                    candidate_fingerprint=base_plan.candidate_fingerprint,
+                    policy_fingerprint=base_plan.policy_fingerprint,
+                    warehouse_environment_id=base_plan.warehouse_environment_id,
+                    items=items,
+                ),
+            }
+        )
+
+    for ordering in ([original, repeated_item], [repeated_item, original]):
+        with pytest.raises(
+            PermissionError, match="overlapping executable items share quality evidence"
+        ):
+            verify_executable_params(
+                _with_items(ordering), report=scoped_report, refusing="admission"
+            )
+
+    with pytest.raises(PermissionError, match="executable item repeats quality evidence"):
+        verify_executable_params(
+            _with_items([repeated_item]), report=scoped_report, refusing="apply"
+        )
