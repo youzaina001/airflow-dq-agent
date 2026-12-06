@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from airflow_dq_agent import check_policy
 from airflow_dq_agent.action_definitions import is_governed_action
 from airflow_dq_agent.check_policy import PolicyRefusal
-from airflow_dq_agent.config import get_settings
+from airflow_dq_agent.config import Settings, get_settings
 from airflow_dq_agent.contracts.models import (
     EvalReport,
     EvalScore,
@@ -176,16 +176,29 @@ def _check_policy_score(report: QualitySuiteReport, proposal: Proposal) -> EvalS
 
 
 def evaluate_proposal(
-    report: QualitySuiteReport, proposal: Proposal | dict[str, Any]
+    report: QualitySuiteReport,
+    proposal: Proposal | dict[str, Any],
+    *,
+    settings: Settings | None = None,
 ) -> EvalReport:
     """Evaluate candidate structure and evidence; compilation remains the authority gate."""
-    settings = get_settings()
+    resolved_settings = get_settings() if settings is None else settings
     parsed, schema = _parse_proposal(proposal)
     if parsed is None:
         scores = [
             schema,
-            _score("citation_quality", 0.0, settings.eval_citation_threshold, "Invalid candidate."),
-            _score("groundedness", 0.0, settings.eval_groundedness_threshold, "Invalid candidate."),
+            _score(
+                "citation_quality",
+                0.0,
+                resolved_settings.eval_citation_threshold,
+                "Invalid candidate.",
+            ),
+            _score(
+                "groundedness",
+                0.0,
+                resolved_settings.eval_groundedness_threshold,
+                "Invalid candidate.",
+            ),
             _score("destructive_risk", 0.0, 1.0, "Invalid candidate."),
             _score("allowlist_compliance", 0.0, 1.0, "Invalid candidate."),
             _score("check_policy", 0.0, 1.0, "Invalid candidate."),
@@ -193,8 +206,8 @@ def evaluate_proposal(
     else:
         scores = [
             schema,
-            _evidence_score(report, parsed, settings.eval_citation_threshold),
-            _groundedness_score(report, parsed, settings.eval_groundedness_threshold),
+            _evidence_score(report, parsed, resolved_settings.eval_citation_threshold),
+            _groundedness_score(report, parsed, resolved_settings.eval_groundedness_threshold),
             _destructive_score(parsed),
             _allowlist_score(parsed),
             _check_policy_score(report, parsed),

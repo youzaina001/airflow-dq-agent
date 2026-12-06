@@ -31,7 +31,7 @@ from airflow_dq_agent.contracts.models import (
     Proposal,
     QualityEvidence,
 )
-from airflow_dq_agent.contracts.tables import get_table_contract
+from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, get_table_contract
 from airflow_dq_agent.demo import seed_warehouse
 from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.planning import compile_remediation_plan
@@ -255,6 +255,7 @@ def _execute_quarantine_sql_rolled_back(
 def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
     parity_warehouse_dsn: str,
     parity_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
     report = run_quality_suite(parity_warehouse_dsn)
@@ -395,11 +396,17 @@ def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
 
     # Controlled null_fill SQL parity on dim_patient.sex inside a rolled-back transaction.
     null_fill = get_governed_action("null_fill")
-    null_fill_rendered = null_fill.render(
-        table="dim_patient",
-        params={"column": "sex", "fill_value": "U"},
-        run_id="parity:null-fill",
-    )
+    with monkeypatch.context() as mp:
+        mp.setitem(
+            TABLE_CONTRACTS,
+            "dim_patient",
+            TABLE_CONTRACTS["dim_patient"].model_copy(update={"allow_null_fill": True}),
+        )
+        null_fill_rendered = null_fill.render(
+            table="dim_patient",
+            params={"column": "sex", "fill_value": "U"},
+            run_id="parity:null-fill",
+        )
     assert null_fill_rendered.target_sql is not None
     with engine.connect() as connection:
         transaction = connection.begin()

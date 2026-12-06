@@ -14,6 +14,7 @@ from airflow_dq_agent.action_definitions import get_governed_action
 from airflow_dq_agent.config import DEFAULT_MAX_TARGET_ROWS, Settings
 from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
 from airflow_dq_agent.contracts.models import ExecutablePlanItem, QualityEvidence, TargetSet
+from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.planning.targets import (
     DEFAULT_MAX_TARGET_ROWS as TARGETS_DEFAULT_MAX_TARGET_ROWS,
 )
@@ -126,8 +127,14 @@ def test_settings_max_target_rows_defaults_reads_env_and_rejects_non_positive(
     ],
 )
 def test_governed_action_render_attaches_limit_and_row_limit_param(
-    action_id: str, table: str, params: dict[str, Any]
+    action_id: str, table: str, params: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if action_id == "null_fill":
+        monkeypatch.setitem(
+            TABLE_CONTRACTS,
+            table,
+            TABLE_CONTRACTS[table].model_copy(update={"allow_null_fill": True}),
+        )
     action = get_governed_action(action_id)
 
     default_step = action.render(table=table, params=params, run_id="render-default")

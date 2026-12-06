@@ -92,6 +92,7 @@ class TableContract(BaseModel):
         default_factory=list,
         description="(column, ref_table, ref_column)",
     )
+    allow_null_fill: bool = False
 
     @field_validator("table", "schema_name")
     @classmethod

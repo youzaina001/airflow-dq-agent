@@ -339,6 +339,11 @@ _INT64_MAX = 2**63 - 1
 
 
 def _validate_null_fill(contract: TableContract, params: dict[str, Any]) -> list[str]:
+    if not contract.allow_null_fill:
+        return [
+            f"null_fill is not allowed on {contract.table}: "
+            "set TableContract.allow_null_fill=True to opt in"
+        ]
     errors: list[str] = []
     if len(contract.primary_key) != 1:
         errors.append("null_fill requires a single-column primary key")
@@ -667,14 +672,17 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             destructive_rank=DestructiveRank.LOW,
             reversible=False,
             required_params=["column", "fill_value"],
-            allowed_tables=frozenset({"fact_orders", "fact_visits", "dim_patient"}),
+            allowed_tables=None,
             preview_sql="UPDATE warehouse.{table} SET {column} = :fill_value WHERE {column} IS NULL",
             derive=_derive_null_fill,
             render=_render_null_fill,
             validate=_validate_null_fill,
             describe_effect=_describe_null_fill,
             mutates_source=True,
-            notes="fill_value is a bound parameter. Column must be in the table contract.",
+            notes=(
+                "Requires explicit TableContract.allow_null_fill=True opt-in. "
+                "fill_value is a bound parameter. Column must be in the table contract."
+            ),
         ),
         _register_governed_action(
             "quarantine_orphans",
@@ -683,15 +691,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             destructive_rank=DestructiveRank.MEDIUM,
             reversible=True,
             required_params=["fk_column", "ref_table", "ref_column", "pk_column"],
-            allowed_tables=frozenset(
-                {
-                    "fact_order_items",
-                    "fact_orders",
-                    "fact_visits",
-                    "fact_adverse_events",
-                    "dim_patient",
-                }
-            ),
+            allowed_tables=None,
             preview_sql=(
                 "INSERT INTO dq.quarantine_rows (run_id, table_name, pk_json, reason, payload)\n"
                 "SELECT :run_id, :table, jsonb_build_object(:pk_column, t.{pk_column}), :reason, to_jsonb(t)\n"
@@ -712,7 +712,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             destructive_rank=DestructiveRank.HIGH,
             reversible=True,
             required_params=["business_key", "pk_column"],
-            allowed_tables=frozenset({"fact_orders", "dim_patient", "dim_customer"}),
+            allowed_tables=None,
             preview_sql=(
                 "INSERT INTO dq.quarantine_rows (run_id, table_name, pk_json, reason, payload)\n"
                 "SELECT :run_id, :table, jsonb_build_object(:pk_column, t.{pk_column}), :reason, to_jsonb(t)\n"
@@ -755,12 +755,6 @@ def get_governed_action(action_id: str) -> GovernedAction:
 def _assert_check_policies_are_bindable() -> None:
     from airflow_dq_agent.quality import registry as quality_registry
 
-    allowed = get_governed_action("dedupe_keep_min_pk").metadata.allowed_tables
-    shipped_tables = getattr(quality_registry, "DEDUPE_KEEP_MIN_PK_TABLES", None)
-    if shipped_tables is not None and shipped_tables != allowed:
-        raise ValueError(
-            "uniqueness Check Policy tables drifted from dedupe_keep_min_pk allowed_tables"
-        )
     check_specs = getattr(quality_registry, "CHECK_SPECS", None)
     if not check_specs:
         return

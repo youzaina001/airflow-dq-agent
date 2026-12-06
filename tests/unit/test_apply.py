@@ -1328,7 +1328,12 @@ def test_governed_action_rejects_unknown_column() -> None:
         )
 
 
-def test_null_fill_requires_contract_compatible_value() -> None:
+def test_null_fill_requires_contract_compatible_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        TABLE_CONTRACTS,
+        "fact_orders",
+        TABLE_CONTRACTS["fact_orders"].model_copy(update={"allow_null_fill": True}),
+    )
     with pytest.raises(ValueError, match="float64"):
         get_governed_action("null_fill").render(
             table="fact_orders",

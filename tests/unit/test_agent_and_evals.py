@@ -6,6 +6,7 @@ from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.agent import run_proposal_agent
 from airflow_dq_agent.cli import _drop_table_proposal, _spurious_green_proposal
+from airflow_dq_agent.config import Settings
 from airflow_dq_agent.contracts.models import (
     CandidateAction,
     CheckStatus,
@@ -14,6 +15,7 @@ from airflow_dq_agent.contracts.models import (
 )
 from airflow_dq_agent.demo import green_report, seeded_failure_report
 from airflow_dq_agent.evals import evaluate_proposal
+from airflow_dq_agent.evals import harness as eval_harness
 
 
 def test_stub_proposal_is_allow_list_grounded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -137,3 +139,89 @@ def test_evaluate_proposal_omits_unexpected_field_input_from_eval_report() -> No
     for score in evaluation.scores:
         assert leaked not in json.dumps(score.details)
         assert leaked not in score.rationale
+
+
+def test_evaluate_proposal_uses_explicit_settings_without_reading_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = seeded_failure_report()
+    completeness = report.get("fact_orders.total_amount.completeness")
+    validity = report.get("fact_orders.status.validity")
+    assert completeness is not None and validity is not None
+    two_failures = report.model_copy(update={"checks": [completeness, validity]})
+    partial_proposal = Proposal(
+        summary="Quarantine orders with missing total_amount only.",
+        root_cause_hypothesis="Required total_amount is NULL.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="quarantine_nulls",
+                evidence=[
+                    QualityEvidence(
+                        check_id=completeness.check_id,
+                        contract_id=completeness.contract_id,
+                    )
+                ],
+                rationale="Handle completeness failure only.",
+            )
+        ],
+        confidence=0.8,
+    )
+
+    monkeypatch.setenv("EVAL_CITATION_THRESHOLD", "0.1")
+    monkeypatch.setenv("EVAL_GROUNDEDNESS_THRESHOLD", "0.1")
+    monkeypatch.setattr(
+        eval_harness,
+        "get_settings",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("get_settings must not be called when settings is supplied")
+        ),
+    )
+
+    strict_eval = evaluate_proposal(
+        two_failures,
+        partial_proposal,
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.8,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    citation_strict = strict_eval.get("citation_quality")
+    assert citation_strict is not None
+    assert citation_strict.score == 0.5
+    assert citation_strict.passed is False
+    assert strict_eval.passed is False
+
+    lenient_eval = evaluate_proposal(
+        two_failures,
+        partial_proposal,
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.5,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    citation_lenient = lenient_eval.get("citation_quality")
+    assert citation_lenient is not None
+    assert citation_lenient.score == 0.5
+    assert citation_lenient.passed is True
+
+    invalid_eval = evaluate_proposal(
+        two_failures,
+        {"summary": "Missing required fields."},
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.8,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    assert invalid_eval.passed is False
+    assert invalid_eval.get("schema_validity") is not None
+    assert invalid_eval.get("schema_validity").passed is False  # type: ignore[union-attr]
+
+    monkeypatch.undo()
+    monkeypatch.setenv("EVAL_CITATION_THRESHOLD", "0.4")
+    monkeypatch.setenv("EVAL_GROUNDEDNESS_THRESHOLD", "0.8")
+    use_settings_without_dotenv(monkeypatch)
+    fallback_eval = evaluate_proposal(two_failures, partial_proposal)
+    assert fallback_eval.get("citation_quality").passed is True  # type: ignore[union-attr]

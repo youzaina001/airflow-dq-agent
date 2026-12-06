@@ -90,6 +90,15 @@ def only_null_fill_patient_sex() -> Iterator[None]:
     yield
 
 
+def _opt_in_null_fill(monkeypatch: pytest.MonkeyPatch, *tables: str) -> None:
+    for table in tables:
+        monkeypatch.setitem(
+            TABLE_CONTRACTS,
+            table,
+            TABLE_CONTRACTS[table].model_copy(update={"allow_null_fill": True}),
+        )
+
+
 def _patient_frames(*, include_nulls: bool = True) -> dict[str, pl.DataFrame]:
     sexes = ["M", None, "F", "U", None] if include_nulls else ["M", "U", "F", "U", "U"]
     return {
@@ -169,7 +178,10 @@ def test_null_fill_derives_and_validates_completeness_with_typed_fill_value(
     assert RENDERER_VERSION == "controlled-renderer-v2"
 
 
-def test_null_fill_derivation_preserves_json_iso_date_string() -> None:
+def test_null_fill_derivation_preserves_json_iso_date_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _opt_in_null_fill(monkeypatch, "fact_visits")
     spec = CheckSpec(
         check_id="fact_visits.visit_date.null_fill_date",
         table="fact_visits",
@@ -222,6 +234,7 @@ def test_null_fill_rejects_non_completeness_dimensions(
 def test_null_fill_validation_rejects_none_dtype_mismatch_disallowed_value_pk_and_composite_pk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _opt_in_null_fill(monkeypatch, "dim_patient", "fact_orders")
     action = get_governed_action("null_fill")
 
     null_errors = action.validate_params("dim_patient", {"column": "sex", "fill_value": None})
@@ -247,7 +260,7 @@ def test_null_fill_validation_rejects_none_dtype_mismatch_disallowed_value_pk_an
     assert any("not allowed on dim_site" in err for err in disallowed_table_errors)
 
     composite = TABLE_CONTRACTS["dim_patient"].model_copy(
-        update={"primary_key": ["patient_sk", "site_sk"]}
+        update={"primary_key": ["patient_sk", "site_sk"], "allow_null_fill": True}
     )
     monkeypatch.setattr(action_definitions, "get_table_contract", lambda _: composite)
     composite_errors = action.validate_params("dim_patient", {"column": "sex", "fill_value": "U"})
@@ -266,7 +279,10 @@ def test_null_fill_validation_rejects_none_dtype_mismatch_disallowed_value_pk_an
     assert bad_spec.check_id not in CHECK_SPECS
 
 
-def test_register_check_rejects_disallowed_fill_value_and_pk_column() -> None:
+def test_register_check_rejects_disallowed_fill_value_and_pk_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _opt_in_null_fill(monkeypatch, "dim_patient")
     bad_allowed = CheckSpec(
         check_id="dim_patient.sex.disallowed_fill",
         table="dim_patient",
@@ -589,8 +605,121 @@ def test_null_fill_candidate_isolation_rejects_extra_fields_and_strips_prose(
 def test_default_demo_and_ddl_stay_quarantine_only() -> None:
     assert "null_fill" not in DEMO_REGISTRY.read_text(encoding="utf-8")
     assert "GRANT UPDATE" not in DDL.read_text(encoding="utf-8")
+    assert all(contract.allow_null_fill is False for contract in TABLE_CONTRACTS.values())
     spec = get_check_spec("dim_patient.sex.completeness")
     assert [policy.action_id for policy in spec.policies] == ["quarantine_nulls"]
+
+
+def test_null_fill_fails_closed_by_default_on_demo_and_custom_tables() -> None:
+    default_contract = TableContract(
+        table="ext_patient_opt_out",
+        grain="one row per patient_sk",
+        description="Custom table without null_fill opt-in.",
+        primary_key=["patient_sk"],
+        columns=[
+            ColumnContract(name="patient_sk", dtype="int64", unique=True),
+            ColumnContract(name="sex", dtype="utf8", nullable=True, allowed_values=["M", "F", "U"]),
+        ],
+    )
+    assert default_contract.allow_null_fill is False
+
+    action = get_governed_action("null_fill")
+    demo_errors = action.validate_params(
+        "fact_orders", {"column": "total_amount", "fill_value": 0.0}
+    )
+    assert any("not allowed on fact_orders" in err for err in demo_errors), demo_errors
+
+    register_contract(default_contract)
+    closed_spec = CheckSpec(
+        check_id="ext_patient_opt_out.sex.completeness",
+        table="ext_patient_opt_out",
+        column="sex",
+        dimension=Dimension.COMPLETENESS,
+        description="sex must be present",
+        policies=[CheckPolicy(action_id="null_fill", parameters={"fill_value": "U"})],
+    )
+    with pytest.raises(ValueError, match="not allowed on ext_patient_opt_out"):
+        register_check(closed_spec)
+    assert closed_spec.check_id not in CHECK_SPECS
+
+    opt_in_contract = TableContract(
+        table="ext_patient_opt_in",
+        grain="one row per patient_sk",
+        description="Custom table with explicit null_fill opt-in.",
+        primary_key=["patient_sk"],
+        allow_null_fill=True,
+        columns=[
+            ColumnContract(name="patient_sk", dtype="int64", unique=True),
+            ColumnContract(name="sex", dtype="utf8", nullable=True, allowed_values=["M", "F", "U"]),
+        ],
+    )
+    register_contract(opt_in_contract)
+    opt_in_spec = CheckSpec(
+        check_id="ext_patient_opt_in.sex.completeness",
+        table="ext_patient_opt_in",
+        column="sex",
+        dimension=Dimension.COMPLETENESS,
+        description="sex must be present",
+        policies=[CheckPolicy(action_id="null_fill", parameters={"fill_value": "U"})],
+    )
+    register_check(opt_in_spec)
+
+    report = run_suite_on_frames(
+        {
+            "ext_patient_opt_in": pl.DataFrame(
+                {
+                    "patient_sk": [1, 2],
+                    "sex": pl.Series("sex", ["M", None], dtype=pl.String),
+                }
+            )
+        }
+    )
+    failed = report.get("ext_patient_opt_in.sex.completeness")
+    assert failed is not None
+    scoped = report.model_copy(update={"checks": [failed]})
+    candidate = Proposal(
+        summary="Fill NULL sex with 'U'.",
+        root_cause_hypothesis="sex was omitted for row 2.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="null_fill",
+                evidence=[
+                    QualityEvidence(check_id=failed.check_id, contract_id=failed.contract_id)
+                ],
+                rationale="Approved opt-in null_fill policy.",
+            )
+        ],
+        confidence=0.95,
+    )
+
+    class _Targets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            return TargetSet(count=1, fingerprint="targets:ext-patient-opt-in")
+
+    assert evaluate_proposal(scoped, candidate).passed is True
+    plan = compile_remediation_plan(scoped, candidate, target_sets=_Targets())
+    assert plan.blocked is False
+    assert evaluate_plan(plan).passed is True
+
+    # Policy drift: withdrawing allow_null_fill must fail closed across eval, compile, and re-eval.
+    TABLE_CONTRACTS["ext_patient_opt_in"] = opt_in_contract.model_copy(
+        update={"allow_null_fill": False}
+    )
+    drifted_eval = evaluate_proposal(scoped, candidate)
+    assert drifted_eval.passed is False
+    assert drifted_eval.get("check_policy").score == 0.0  # type: ignore[union-attr]
+
+    class _NoLookup:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            raise AssertionError("withdrawn allow_null_fill must block before target lookup")
+
+    blocked_plan = compile_remediation_plan(scoped, candidate, target_sets=_NoLookup())
+    assert blocked_plan.blocked is True
+    assert evaluate_plan(plan).get("policy_snapshot").score == 0.0  # type: ignore[union-attr]
 
 
 # --- 4. Opted-in helpers, YAML example, CLI shadow, and Airflow DAG ---
@@ -614,6 +743,7 @@ def test_register_null_fill_patient_sex_is_idempotent_and_refuses_policy_conflic
     register_null_fill_patient_sex()
 
     contract = get_table_contract(NULL_FILL_PATIENT_TABLE)
+    assert contract.allow_null_fill is True
     assert contract.primary_key == ["patient_sk"]
     assert contract.column("sex").nullable is True
     assert contract.column("sex").allowed_values == ["M", "F", "U"]
@@ -622,6 +752,13 @@ def test_register_null_fill_patient_sex_is_idempotent_and_refuses_policy_conflic
     assert spec.policies == [
         CheckPolicy(action_id="null_fill", parameters={"fill_value": NULL_FILL_PATIENT_VALUE})
     ]
+
+    TABLE_CONTRACTS[NULL_FILL_PATIENT_TABLE] = contract.model_copy(
+        update={"allow_null_fill": False}
+    )
+    CHECK_SPECS.clear()
+    with pytest.raises(ValueError, match="allow_null_fill=False"):
+        register_null_fill_patient_sex()
 
 
 def test_example_yaml_loads_and_runs_shadow_cli(
@@ -858,7 +995,10 @@ def test_null_fill_example_dag_topology_hitl_config_and_apply_mode_off_skips(
 
 
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
-def test_null_fill_rejects_non_finite_floats(bad_value: float) -> None:
+def test_null_fill_rejects_non_finite_floats(
+    bad_value: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _opt_in_null_fill(monkeypatch, "fact_orders")
     action = get_governed_action("null_fill")
     errors = action.validate_params(
         "fact_orders", {"column": "total_amount", "fill_value": bad_value}
@@ -891,6 +1031,7 @@ tables:
     grain: one row per visit_id
     description: Visits.
     primary_key: [visit_id]
+    allow_null_fill: true
     columns:
       - name: visit_id
         dtype: int64
@@ -962,6 +1103,7 @@ checks:
             grain="one row per order_id",
             description="Orders.",
             primary_key=["order_id"],
+            allow_null_fill=True,
             columns=[
                 ColumnContract(name="order_id", dtype="int64", unique=True),
                 ColumnContract(name="order_ts", dtype="datetime", nullable=True),
@@ -1068,8 +1210,9 @@ def test_provision_null_fill_apply_login_never_leaks_password_in_sql_or_errors(
     ],
 )
 def test_null_fill_rejects_float_fill_values_the_bind_would_change(
-    raw_value: int, reason: str
+    raw_value: int, reason: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _opt_in_null_fill(monkeypatch, "fact_orders")
     action = get_governed_action("null_fill")
     errors = action.validate_params(
         "fact_orders", {"column": "total_amount", "fill_value": raw_value}
@@ -1089,7 +1232,10 @@ def test_null_fill_rejects_float_fill_values_the_bind_would_change(
 
 
 @pytest.mark.parametrize("raw_value", [2**63, -(2**63) - 1])
-def test_null_fill_rejects_int64_fill_values_outside_the_column_range(raw_value: int) -> None:
+def test_null_fill_rejects_int64_fill_values_outside_the_column_range(
+    raw_value: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _opt_in_null_fill(monkeypatch, "fact_orders")
     action = get_governed_action("null_fill")
     errors = action.validate_params(
         "fact_orders", {"column": "customer_sk", "fill_value": raw_value}
@@ -1097,7 +1243,10 @@ def test_null_fill_rejects_int64_fill_values_outside_the_column_range(raw_value:
     assert any("int64 range" in err for err in errors), errors
 
 
-def test_null_fill_review_shows_the_exact_value_the_update_binds() -> None:
+def test_null_fill_review_shows_the_exact_value_the_update_binds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _opt_in_null_fill(monkeypatch, "fact_orders")
     action = get_governed_action("null_fill")
     params = {"column": "total_amount", "fill_value": 3}
     assert action.validate_params("fact_orders", params) == []

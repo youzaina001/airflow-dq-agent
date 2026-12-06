@@ -19,6 +19,7 @@ from airflow_dq_agent.contracts.fingerprints import (
     report_payload_fingerprint,
 )
 from airflow_dq_agent.contracts.models import CheckStatus, NonExecutablePlanItem
+from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.evals import evaluate_plan, evaluate_proposal
 from airflow_dq_agent.planning import compile_remediation_plan
@@ -469,6 +470,11 @@ def test_compiler_refuses_different_actions_citing_same_check(
     assert failed is not None
     spec = get_check_spec(failed.check_id)
     if second_action == "null_fill":
+        monkeypatch.setitem(
+            TABLE_CONTRACTS,
+            failed.table,
+            TABLE_CONTRACTS[failed.table].model_copy(update={"allow_null_fill": True}),
+        )
         monkeypatch.setitem(
             CHECK_SPECS,
             failed.check_id,

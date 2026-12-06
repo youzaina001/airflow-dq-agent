@@ -405,6 +405,7 @@ def register_null_fill_patient_sex() -> None:
                 grain="one row per patient_sk",
                 description="Synthetic subjects for opted-in governed null_fill remediation. No real PII.",
                 primary_key=["patient_sk"],
+                allow_null_fill=True,
                 columns=[
                     ColumnContract(name="patient_sk", dtype="int64", unique=True),
                     ColumnContract(name="subject_id", dtype="utf8", unique=True),
@@ -421,6 +422,14 @@ def register_null_fill_patient_sex() -> None:
             )
         )
     existing = CHECK_SPECS.get(NULL_FILL_PATIENT_CHECK_ID)
+    if existing is not None and existing.policies != [expected_policy]:
+        raise ValueError(
+            f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with a different Check Policy"
+        )
+    if not TABLE_CONTRACTS[NULL_FILL_PATIENT_TABLE].allow_null_fill:
+        raise ValueError(
+            f"{NULL_FILL_PATIENT_TABLE!r} is already registered with allow_null_fill=False"
+        )
     if existing is None:
         register_check(
             CheckSpec(
@@ -431,10 +440,6 @@ def register_null_fill_patient_sex() -> None:
                 description="sex must be present",
                 policies=[expected_policy],
             )
-        )
-    elif existing.policies != [expected_policy]:
-        raise ValueError(
-            f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with a different Check Policy"
         )
 
 
