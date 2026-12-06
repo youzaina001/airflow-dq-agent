@@ -1771,6 +1771,32 @@ def test_null_fill_login_identity_and_inherited_privileges_fail_closed(
             "ALTER DATABASE postgres OWNER TO CURRENT_USER",
             "owns database postgres",
         ),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA warehouse "
+            "GRANT INSERT ON TABLES TO dq_null_fill_apply",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA warehouse "
+            "REVOKE INSERT ON TABLES FROM dq_null_fill_apply",
+            "default privilege INSERT for dq_null_fill_apply",
+        ),
+        (
+            "CREATE FUNCTION warehouse.stray_echo(TEXT) RETURNS TEXT LANGUAGE sql "
+            "AS 'SELECT $1'; "
+            "GRANT EXECUTE ON FUNCTION warehouse.stray_echo(TEXT) "
+            "TO dq_null_fill_apply WITH GRANT OPTION",
+            "DROP FUNCTION IF EXISTS warehouse.stray_echo(TEXT)",
+            "grant option on function warehouse.stray_echo(text)",
+        ),
+        (
+            "CREATE SCHEMA dq_stray; "
+            "GRANT USAGE ON SCHEMA dq_stray TO dq_null_fill_apply WITH GRANT OPTION",
+            "DROP SCHEMA IF EXISTS dq_stray CASCADE",
+            "grant option on schema dq_stray",
+        ),
+        (
+            "GRANT CONNECT ON DATABASE postgres TO dq_null_fill_apply_login WITH GRANT OPTION",
+            "REVOKE CONNECT ON DATABASE postgres FROM dq_null_fill_apply_login CASCADE",
+            "grant option on database postgres",
+        ),
     ],
     ids=[
         "schema-create-public",
@@ -1781,6 +1807,10 @@ def test_null_fill_login_identity_and_inherited_privileges_fail_closed(
         "table-trigger-public",
         "default-privilege-public",
         "other-database-owner",
+        "default-privilege-role",
+        "function-grant-option-elsewhere",
+        "schema-grant-option-elsewhere",
+        "database-grant-option-elsewhere",
     ],
 )
 def test_null_fill_privilege_check_covers_schemas_databases_and_definer_functions(
@@ -1857,6 +1887,34 @@ def test_null_fill_privilege_check_covers_schemas_databases_and_definer_function
             "SELECT 1",
             "grant option on warehouse.dim_patient",
         ),
+        (
+            "GRANT SELECT ON warehouse.dim_site TO dq_null_fill_apply WITH GRANT OPTION",
+            "SELECT 1",
+            "grant option on warehouse.dim_site",
+        ),
+        (
+            "CREATE SEQUENCE warehouse.stray_seq; "
+            "GRANT SELECT ON SEQUENCE warehouse.stray_seq TO dq_null_fill_apply WITH GRANT OPTION",
+            "DROP SEQUENCE IF EXISTS warehouse.stray_seq",
+            "grant option on warehouse.stray_seq",
+        ),
+        (
+            "GRANT EXECUTE ON FUNCTION dq.admission_consumed(TEXT) "
+            "TO dq_null_fill_apply WITH GRANT OPTION",
+            "SELECT 1",
+            "grant option on function dq.admission_consumed(text)",
+        ),
+        (
+            "GRANT USAGE ON SCHEMA warehouse TO dq_null_fill_apply WITH GRANT OPTION",
+            "SELECT 1",
+            "grant option on schema warehouse",
+        ),
+        (
+            'GRANT CONNECT, TEMPORARY ON DATABASE "{database}" '
+            "TO dq_null_fill_apply_login WITH GRANT OPTION",
+            "SELECT 1",
+            "grant option on database {database}",
+        ),
     ],
     ids=[
         "role-superuser",
@@ -1866,6 +1924,11 @@ def test_null_fill_privilege_check_covers_schemas_databases_and_definer_function
         "membership-set",
         "warehouse-sequence-usage",
         "column-grant-option",
+        "table-grant-option",
+        "sequence-grant-option",
+        "dq-function-grant-option",
+        "schema-grant-option",
+        "database-grant-option",
     ],
 )
 def test_null_fill_provisioning_reconciles_role_powers_it_owns(
@@ -1885,12 +1948,16 @@ def test_null_fill_provisioning_reconciles_role_powers_it_owns(
     _restricted, null_fill_dsn = _provision_null_fill_env(required_warehouse_dsn)
     owner = make_engine(required_warehouse_dsn)
     engines = [make_engine(null_fill_dsn)]
+    with owner.connect() as conn:
+        database = str(conn.execute(text("SELECT current_database()")).scalar_one())
     try:
         verify_null_fill_apply_identity(engines[0])
         with owner.begin() as conn:
-            for statement in grant.split("; "):
+            for statement in grant.format(database=database).split("; "):
                 conn.execute(text(statement))
-        with pytest.raises(NullFillCredentialError, match=re.escape(violation)):
+        with pytest.raises(
+            NullFillCredentialError, match=re.escape(violation.format(database=database))
+        ):
             verify_null_fill_apply_identity(engines[0])
         engines.append(make_engine(provision_null_fill_apply_login(required_warehouse_dsn)))
         verify_null_fill_apply_identity(engines[-1])
@@ -1937,4 +2004,58 @@ def test_null_fill_provisioning_strips_database_create_from_its_roles(
             )
     finally:
         rotated.dispose()
+        owner.dispose()
+
+
+def test_null_fill_provisioning_revokes_grants_the_login_passed_on(
+    required_warehouse_dsn: str,
+    isolated_null_fill_catalog: None,
+) -> None:
+    """Review of 4132931: a right the login handed on must not block rotation."""
+    from airflow_dq_agent.adoption import (
+        NULL_FILL_ROLE,
+        provision_null_fill_apply_login,
+        verify_null_fill_apply_identity,
+    )
+
+    _restricted, null_fill_dsn = _provision_null_fill_env(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
+    engines = [make_engine(null_fill_dsn)]
+    function = "dq.admission_consumed(TEXT)"
+
+    def _reader_can_execute() -> bool:
+        with owner.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT has_function_privilege('dq_stray_reader', :fn, 'EXECUTE')"),
+                    {"fn": function},
+                ).scalar_one()
+            )
+
+    try:
+        with owner.begin() as conn:
+            conn.execute(text("CREATE ROLE dq_stray_reader NOLOGIN"))
+            conn.execute(
+                text(f"GRANT EXECUTE ON FUNCTION {function} TO {NULL_FILL_ROLE} WITH GRANT OPTION")
+            )
+            conn.execute(text(f"GRANT USAGE ON SCHEMA dq TO {NULL_FILL_ROLE} WITH GRANT OPTION"))
+        with engines[0].begin() as conn:
+            conn.execute(text(f"GRANT EXECUTE ON FUNCTION {function} TO dq_stray_reader"))
+            conn.execute(text("GRANT USAGE ON SCHEMA dq TO dq_stray_reader"))
+        assert _reader_can_execute() is True
+        engines.append(make_engine(provision_null_fill_apply_login(required_warehouse_dsn)))
+        verify_null_fill_apply_identity(engines[-1])
+        assert _reader_can_execute() is False
+    finally:
+        with owner.begin() as conn:
+            conn.execute(
+                text(
+                    "DO $$ BEGIN "
+                    "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dq_stray_reader') THEN "
+                    "DROP OWNED BY dq_stray_reader; DROP ROLE dq_stray_reader; "
+                    "END IF; END $$"
+                )
+            )
+        for engine in engines:
+            engine.dispose()
         owner.dispose()

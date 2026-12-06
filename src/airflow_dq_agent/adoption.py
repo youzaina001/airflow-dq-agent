@@ -48,9 +48,10 @@ _USER_SCHEMA_FILTER = (
 # Everything that would let the null_fill login change data beyond UPDATE (sex) on
 # warehouse.dim_patient: role attributes of the login or its role, any other role it
 # belongs to, ADMIN or SET on its role membership, owned databases, schemas or relations,
-# CREATE on any database or schema, SECURITY DEFINER functions other than the three
-# apply-audit ones, table, sequence, or column write privileges, grant options, and
-# default privileges that would grant writes on future objects, including PUBLIC grants.
+# CREATE on the current database or any schema, SECURITY DEFINER functions other than the
+# three apply-audit ones, table, sequence, or column write privileges, any grant option on
+# a table, column, sequence, function, schema, or database, and default privileges that
+# would grant writes on future objects, including PUBLIC grants.
 _NULL_FILL_ALLOWED_DEFINER_FUNCTIONS = (
     "dq.admission_consumed(text)",
     "dq.committed_apply_result(text)",
@@ -152,18 +153,61 @@ WHERE {_USER_SCHEMA_FILTER}
     )
   )
 UNION ALL
-SELECT DISTINCT 'grant option on ' || n.nspname || '.' || c.relname
-FROM pg_attribute AS a
-JOIN pg_class AS c ON c.oid = a.attrelid
+SELECT 'grant option on ' || n.nspname || '.' || c.relname
+FROM pg_class AS c
 JOIN pg_namespace AS n ON n.oid = c.relnamespace
 WHERE {_USER_SCHEMA_FILTER}
   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-  AND a.attnum > 0
-  AND NOT a.attisdropped
-  AND has_column_privilege(
-    CAST(:login AS name), c.oid, a.attnum,
-    'SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, '
-    'REFERENCES WITH GRANT OPTION'
+  AND (
+    has_table_privilege(
+      CAST(:login AS name), c.oid,
+      'SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, '
+      'DELETE WITH GRANT OPTION, TRUNCATE WITH GRANT OPTION, '
+      'REFERENCES WITH GRANT OPTION, TRIGGER WITH GRANT OPTION'
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM pg_attribute AS a
+      WHERE a.attrelid = c.oid
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+        AND has_column_privilege(
+          CAST(:login AS name), c.oid, a.attnum,
+          'SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, '
+          'REFERENCES WITH GRANT OPTION'
+        )
+    )
+  )
+UNION ALL
+SELECT 'grant option on ' || n.nspname || '.' || c.relname
+FROM pg_class AS c
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND c.relkind = 'S'
+  -- The CASE keeps the planner from calling this on non-sequences before the filter.
+  AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(
+    CAST(:login AS name), c.oid,
+    'USAGE WITH GRANT OPTION, SELECT WITH GRANT OPTION, UPDATE WITH GRANT OPTION'
+  ) END
+UNION ALL
+SELECT 'grant option on function ' || CAST(CAST(p.oid AS regprocedure) AS text)
+FROM pg_proc AS p
+JOIN pg_namespace AS n ON n.oid = p.pronamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND has_function_privilege(CAST(:login AS name), p.oid, 'EXECUTE WITH GRANT OPTION')
+UNION ALL
+SELECT 'grant option on schema ' || n.nspname
+FROM pg_namespace AS n
+WHERE {_USER_SCHEMA_FILTER}
+  AND has_schema_privilege(
+    CAST(:login AS name), n.oid, 'USAGE WITH GRANT OPTION, CREATE WITH GRANT OPTION'
+  )
+UNION ALL
+SELECT 'grant option on database ' || d.datname
+FROM pg_database AS d
+WHERE has_database_privilege(
+    CAST(:login AS name), d.oid,
+    'CONNECT WITH GRANT OPTION, TEMPORARY WITH GRANT OPTION, CREATE WITH GRANT OPTION'
   )
 UNION ALL
 SELECT DISTINCT 'default privilege ' || acl.privilege_type || ' for '
@@ -601,44 +645,44 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
             )
             connection.execute(
                 text(
-                    f"REVOKE CREATE ON SCHEMA warehouse, dq "
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"REVOKE ALL ON SCHEMA warehouse, dq "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL TABLES IN SCHEMA warehouse "
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA warehouse "
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL TABLES IN SCHEMA dq "
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA dq "
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA dq "
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(
                 text(
-                    f'REVOKE CREATE ON DATABASE "{database}" '
-                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f'REVOKE ALL ON DATABASE "{database}" '
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN} CASCADE"
                 )
             )
             connection.execute(

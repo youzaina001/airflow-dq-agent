@@ -50,8 +50,9 @@
   `WAREHOUSE_DSN`. `provision_null_fill_apply_login` creates that login, holding
   its one role without ADMIN or SET, and `verify_null_fill_apply_identity` with
   `NullFillCredentialError` refuses any other identity or any wider write path,
-  including role attributes on either role, grant options, and default privileges. `make compose-hitl-null-fill` runs the
-  Airflow proof in its own disposable Compose project. See
+  including role attributes on either role, any grant option, and default
+  privileges. Requires PostgreSQL 16 or later. `make compose-hitl-null-fill`
+  runs the Airflow proof in its own disposable Compose project. See
   `docs/null-fill-policy.md` (#10).
 - Pure, connection-free `AuthorizationGate` in
   `airflow_dq_agent.planning.authorization` (`authorize_admission`,
