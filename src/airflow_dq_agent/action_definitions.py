@@ -7,14 +7,17 @@ resolution, and execution cross this one seam instead of switching on action IDs
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from airflow_dq_agent.config import DEFAULT_MAX_TARGET_ROWS
 from airflow_dq_agent.contracts.models import (
+    ActionEffectKind,
     DestructiveRank,
     Dimension,
     TargetMembership,
@@ -38,14 +41,124 @@ class RenderedStep(BaseModel):
     target_params: dict[str, Any] = Field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ActionReviewDetails:
+    """Sample-free human review details derived from one governed action and its params."""
+
+    column: str | None
+    fill_value: str | bool | int | float | None
+    effect_kind: ActionEffectKind
+    effect: str
+    reversibility: str
+
+
 DerivedParams = Callable[[CheckSpec, TableContract, dict[str, Any]], dict[str, Any]]
 RenderAction = Callable[[RemediationAction, TableContract, dict[str, Any], str], RenderedStep]
 ValidateAction = Callable[[TableContract, dict[str, Any]], list[str]]
 ReferencedTables = Callable[[CheckSpec, TableContract], tuple[str, ...]]
+DescribeEffect = Callable[
+    [str, Mapping[str, Any]], tuple[str | None, str | bool | int | float | None, str]
+]
 
 
 def _no_referenced_tables(_: CheckSpec, __: TableContract) -> tuple[str, ...]:
     return ()
+
+
+def _param_name(params: Mapping[str, Any], key: str) -> str | None:
+    value = params.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _review_scalar(value: Any) -> str | bool | int | float | None:
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, (str, bool, int, float)):
+        return value
+    return None
+
+
+def _describe_no_op_alert(
+    qualified: str, _: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    return (
+        None,
+        None,
+        f"Alert only: records the failure on {qualified}; makes no warehouse changes.",
+    )
+
+
+def _describe_schema_drift_ticket(
+    qualified: str, _: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    return (
+        None,
+        None,
+        f"Contract review only: records schema drift on {qualified}; makes no warehouse changes.",
+    )
+
+
+def _describe_quarantine_nulls(
+    qualified: str, params: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    column = _param_name(params, "column")
+    predicate = f" where {column} IS NULL" if column else ""
+    return (
+        column,
+        None,
+        f"Quarantine copy: copies rows from {qualified}{predicate} into dq.quarantine_rows; "
+        "source rows stay unchanged.",
+    )
+
+
+def _describe_quarantine_invalids(
+    qualified: str, params: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    column = _param_name(params, "column")
+    detail = f" on {column}" if column else ""
+    return (
+        column,
+        None,
+        f"Quarantine copy: copies rows from {qualified} failing the controlled validity rule"
+        f"{detail} into dq.quarantine_rows; source rows stay unchanged.",
+    )
+
+
+def _describe_quarantine_orphans(
+    qualified: str, params: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    column = _param_name(params, "fk_column")
+    detail = f" where {column} has no parent row" if column else ""
+    return (
+        column,
+        None,
+        f"Quarantine copy: copies orphan rows from {qualified}{detail} into dq.quarantine_rows; "
+        "source rows stay unchanged.",
+    )
+
+
+def _describe_dedupe(
+    qualified: str, _: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    return (
+        None,
+        None,
+        f"Quarantine copy: copies duplicate business-key rows from {qualified} (keeping MIN(pk)) "
+        "into dq.quarantine_rows; source rows stay unchanged.",
+    )
+
+
+def _describe_null_fill(
+    qualified: str, params: Mapping[str, Any]
+) -> tuple[str | None, str | bool | int | float | None, str]:
+    column = _param_name(params, "column")
+    fill_value = _review_scalar(params.get("fill_value"))
+    target = f"{qualified}.{column}" if column else qualified
+    return (
+        column,
+        fill_value,
+        f"Source UPDATE: sets {target} from NULL to {fill_value!r} in place.",
+    )
 
 
 def _require_positive_int(name: str, value: int) -> int:
@@ -63,6 +176,7 @@ class GovernedAction:
     _render: RenderAction
     _validate: ValidateAction
     _referenced_tables: ReferencedTables = _no_referenced_tables
+    _describe_effect: DescribeEffect = _describe_no_op_alert
     target_membership: TargetMembership = "all_failed_rows"
     mutates_source: bool = False
 
@@ -124,6 +238,43 @@ class GovernedAction:
             )
         return step
 
+    def describe_review(self, table: str, params: Mapping[str, Any]) -> ActionReviewDetails:
+        """Return sample-free effect and reversibility details for human review."""
+        try:
+            qualified = get_table_contract(table).qualified
+        except KeyError:
+            qualified = table
+        column, fill_value, effect = self._describe_effect(qualified, params)
+        effect_kind: ActionEffectKind
+        if not self.mutates:
+            effect_kind = "none"
+        elif self.mutates_source:
+            effect_kind = "source_update"
+        else:
+            effect_kind = "quarantine_copy"
+        if not self.metadata.reversible:
+            if self.mutates_source:
+                reversibility = (
+                    "Not reversible: modifies source rows in place with no automatic undo."
+                )
+            else:
+                reversibility = "Not reversible: no automatic undo."
+        elif not self.mutates:
+            reversibility = "No warehouse mutation; nothing to reverse."
+        elif self.mutates_source:
+            reversibility = "Reversible: source updates can be undone."
+        else:
+            reversibility = (
+                "Reversible: copies rows into dq.quarantine_rows without modifying source rows."
+            )
+        return ActionReviewDetails(
+            column=column,
+            fill_value=fill_value,
+            effect_kind=effect_kind,
+            effect=effect,
+            reversibility=reversibility,
+        )
+
 
 def _require_column(spec: CheckSpec, message: str) -> str:
     if spec.column is None:
@@ -170,6 +321,33 @@ def _validate_orphans(contract: TableContract, params: dict[str, Any]) -> list[s
     foreign_key = (params.get("fk_column"), params.get("ref_table"), params.get("ref_column"))
     if foreign_key not in contract.foreign_keys:
         errors.append("fk_column/ref_table/ref_column must match a contracted foreign key")
+    return errors
+
+
+def _validate_null_fill(contract: TableContract, params: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    if len(contract.primary_key) != 1:
+        errors.append("null_fill requires a single-column primary key")
+    column_name = str(params["column"])
+    if column_name in contract.primary_key:
+        errors.append(f"null_fill cannot target primary-key column {column_name!r}")
+    raw_value = params["fill_value"]
+    if raw_value is None:
+        errors.append(f"{contract.table}.{column_name} fill_value cannot be null")
+        return errors
+    try:
+        coerced = contract.coerce_column_value(column_name, raw_value)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return errors
+    if isinstance(coerced, float) and not math.isfinite(coerced):
+        errors.append(f"{contract.table}.{column_name} fill_value must be finite")
+        return errors
+    allowed_values = contract.column(column_name).allowed_values
+    if allowed_values is not None and coerced not in allowed_values:
+        errors.append(
+            f"{contract.table}.{column_name} fill_value {coerced!r} is not in allowed_values"
+        )
     return errors
 
 
@@ -227,11 +405,19 @@ def _derive_dedupe(_: CheckSpec, contract: TableContract, params: dict[str, Any]
     return {**params, "pk_column": _single_pk(contract)}
 
 
-def _derive_null_fill(spec: CheckSpec, _: TableContract, params: dict[str, Any]) -> dict[str, Any]:
-    return {
-        **params,
-        "column": _require_column(spec, "null-fill policy does not name a target column"),
-    }
+def _derive_null_fill(
+    spec: CheckSpec, contract: TableContract, params: dict[str, Any]
+) -> dict[str, Any]:
+    if spec.dimension is not Dimension.COMPLETENESS:
+        raise ValueError("null_fill policy requires a completeness check")
+    _single_pk(contract)
+    column = _require_column(spec, "null-fill policy does not name a target column")
+    derived = {**params, "column": column}
+    raw_value = derived.get("fill_value")
+    if isinstance(raw_value, date):
+        contract.coerce_column_value(column, raw_value)
+        derived["fill_value"] = raw_value.isoformat()
+    return derived
 
 
 def _quarantine_queries(
@@ -363,6 +549,7 @@ def _register_governed_action(
     render: RenderAction,
     validate: ValidateAction = _validate_no_additional_rules,
     referenced_tables: ReferencedTables = _no_referenced_tables,
+    describe_effect: DescribeEffect = _describe_no_op_alert,
     target_membership: TargetMembership = "all_failed_rows",
     mutates_source: bool = False,
     optional_params: list[str] | None = None,
@@ -385,6 +572,7 @@ def _register_governed_action(
         render,
         validate,
         referenced_tables,
+        describe_effect,
         target_membership=target_membership,
         mutates_source=mutates_source,
     )
@@ -404,6 +592,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             preview_sql="-- no-op: alert only for {check_id} on {table}",
             derive=_derive_no_op,
             render=_render_no_op,
+            describe_effect=_describe_no_op_alert,
             target_membership="no_row_targets",
         ),
         _register_governed_action(
@@ -422,6 +611,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             derive=_derive_nulls,
             render=_render_nulls,
             validate=_validate_primary_key,
+            describe_effect=_describe_quarantine_nulls,
             notes="Apply never DELETEs from the source in v1; quarantine is copy-only.",
         ),
         _register_governed_action(
@@ -439,6 +629,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             derive=_derive_invalids,
             render=_render_invalids,
             validate=_validate_invalids,
+            describe_effect=_describe_quarantine_invalids,
             notes="The predicate is looked up from CHECK_SPECS by check_id. It is never supplied by an agent.",
         ),
         _register_governed_action(
@@ -452,6 +643,8 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             preview_sql="UPDATE warehouse.{table} SET {column} = :fill_value WHERE {column} IS NULL",
             derive=_derive_null_fill,
             render=_render_null_fill,
+            validate=_validate_null_fill,
+            describe_effect=_describe_null_fill,
             mutates_source=True,
             notes="fill_value is a bound parameter. Column must be in the table contract.",
         ),
@@ -482,6 +675,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             render=_render_orphans,
             validate=_validate_orphans,
             referenced_tables=_referenced_tables_orphans,
+            describe_effect=_describe_quarantine_orphans,
         ),
         _register_governed_action(
             "dedupe_keep_min_pk",
@@ -502,6 +696,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             derive=_derive_dedupe,
             render=_render_dedupe,
             validate=_validate_primary_key,
+            describe_effect=_describe_dedupe,
             target_membership="duplicate_extras_keep_min_pk",
             notes="HIGH rank: HITL must approve. v1 copies dupes; it does not DELETE.",
         ),
@@ -516,6 +711,7 @@ _GOVERNED_ACTIONS: dict[str, GovernedAction] = {
             preview_sql="-- schema drift is a contract change, not a DML step",
             derive=_derive_no_op,
             render=_render_no_op,
+            describe_effect=_describe_schema_drift_ticket,
             target_membership="no_row_targets",
         ),
     )

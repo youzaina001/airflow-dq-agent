@@ -23,6 +23,7 @@ x-airflow-common: &airflow-common
     AIRFLOW_UID: ${AIRFLOW_UID:-50000}
     AIRFLOW_CONFIG: '/opt/airflow/config/airflow.cfg'
     PYTHONPATH: ${AIRFLOW_PYTHONPATH:-/opt/airflow/src}
+    DQ_COMPOSE_CRASH_MARKER: ${DQ_COMPOSE_CRASH_MARKER:-/opt/airflow/traces/.apply-crash-once}
     WAREHOUSE_DSN: postgresql+psycopg://dq:dq@warehouse:5432/warehouse
     READ_DSN: ${READ_DSN:-postgresql+psycopg://dq:dq@warehouse:5432/warehouse}
     AUDIT_DSN: ${AUDIT_DSN:-postgresql+psycopg://dq:dq@warehouse:5432/warehouse}

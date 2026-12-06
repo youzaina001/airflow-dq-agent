@@ -59,10 +59,16 @@ def build_approval_review(
         if not isinstance(item, ExecutablePlanItem):
             continue
         action = get_governed_action(item.action_id)
+        details = action.describe_review(item.table, item.params)
         items.append(
             ApprovalReviewItem(
                 action_id=item.action_id,
                 table=item.table,
+                column=details.column,
+                fill_value=details.fill_value,
+                effect_kind=details.effect_kind,
+                effect=details.effect,
+                reversibility=details.reversibility,
                 evidence_check_ids=[evidence.check_id for evidence in item.evidence],
                 target_count=item.target_set.count,
                 target_fingerprint=item.target_set.fingerprint,
@@ -122,9 +128,14 @@ def render_approval_review_body(review: ApprovalReview) -> str:
         mutates = "yes" if item.mutates else "no"
         reversible = "yes" if item.reversible else "no"
         checks = ", ".join(item.evidence_check_ids)
-        lines.append(
-            f"- {item.action_id} on {item.table}; mutates={mutates}; reversible={reversible}"
-        )
+        target = f"{item.table}.{item.column}" if item.column else item.table
+        lines.append(f"- {item.action_id} on {target}; mutates={mutates}; reversible={reversible}")
+        if item.effect:
+            lines.append(f"  Effect: {item.effect}")
+        if item.fill_value is not None:
+            lines.append(f"  Fixed fill value: {item.fill_value!r}")
+        if item.reversibility:
+            lines.append(f"  Reversibility: {item.reversibility}")
         lines.append(f"  Quality Evidence: {checks}")
         lines.append(
             "  Remediation Target Set "
