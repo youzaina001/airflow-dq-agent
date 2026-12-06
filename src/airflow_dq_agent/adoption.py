@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.contracts.models import Dimension
@@ -41,6 +41,106 @@ NULL_FILL_TARGET_PATIENT_SKS = (501, 504)
 NULL_FILL_UNCHANGED_PATIENT_SKS = (500, 502, 503)
 NULL_FILL_ROLE = "dq_null_fill_apply"
 NULL_FILL_APPLY_LOGIN = "dq_null_fill_apply_login"
+
+_USER_SCHEMA_FILTER = (
+    "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
+)
+# Everything that would let the null_fill login change data beyond UPDATE (sex) on
+# warehouse.dim_patient: role attributes, any inherited role, owned objects, and table,
+# sequence, or column write privileges, including those granted to PUBLIC.
+_NULL_FILL_PRIVILEGE_VIOLATIONS_SQL = f"""
+SELECT 'role attribute ' || flag.attr AS violation
+FROM pg_roles AS r
+CROSS JOIN LATERAL (
+  VALUES ('SUPERUSER', r.rolsuper), ('CREATEDB', r.rolcreatedb),
+         ('CREATEROLE', r.rolcreaterole), ('REPLICATION', r.rolreplication),
+         ('BYPASSRLS', r.rolbypassrls)
+) AS flag(attr, enabled)
+WHERE r.rolname = CAST(:login AS name) AND flag.enabled
+UNION ALL
+SELECT 'member of ' || other.rolname
+FROM pg_roles AS other
+WHERE other.rolname NOT IN (CAST(:login AS name), CAST(:role AS name))
+  AND pg_has_role(CAST(:login AS name), other.oid, 'MEMBER')
+UNION ALL
+SELECT 'owns ' || n.nspname || '.' || c.relname
+FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+  AND pg_has_role(CAST(:login AS name), c.relowner, 'MEMBER')
+UNION ALL
+SELECT 'table write on ' || n.nspname || '.' || c.relname
+FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND has_table_privilege(CAST(:login AS name), c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+UNION ALL
+SELECT 'sequence write on ' || n.nspname || '.' || c.relname
+FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND c.relkind = 'S'
+  -- CASE keeps the planner from calling has_sequence_privilege on non-sequences.
+  AND CASE
+    WHEN c.relkind = 'S' THEN has_sequence_privilege(CAST(:login AS name), c.oid, 'UPDATE')
+    ELSE false
+  END
+UNION ALL
+SELECT 'column write on ' || n.nspname || '.' || c.relname || '.' || a.attname
+FROM pg_attribute AS a
+JOIN pg_class AS c ON c.oid = a.attrelid
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+  AND NOT has_table_privilege(CAST(:login AS name), c.oid, 'INSERT, UPDATE')
+  AND (
+    has_column_privilege(CAST(:login AS name), c.oid, a.attnum, 'INSERT')
+    OR (
+      has_column_privilege(CAST(:login AS name), c.oid, a.attnum, 'UPDATE')
+      AND NOT (n.nspname = 'warehouse' AND c.relname = 'dim_patient' AND a.attname = 'sex')
+    )
+  )
+ORDER BY 1
+"""
+
+
+class NullFillCredentialError(RuntimeError):
+    """The null_fill apply connection is not the dedicated least-privilege login."""
+
+
+def _null_fill_privilege_violations(connection: Connection) -> list[str]:
+    rows = connection.execute(
+        text(_NULL_FILL_PRIVILEGE_VIOLATIONS_SQL),
+        {"login": NULL_FILL_APPLY_LOGIN, "role": NULL_FILL_ROLE},
+    )
+    return [str(row[0]) for row in rows]
+
+
+def _refuse_null_fill_privilege_violations(violations: list[str]) -> None:
+    if violations:
+        raise NullFillCredentialError(
+            f"{NULL_FILL_APPLY_LOGIN} can change more than warehouse.dim_patient.sex: "
+            + "; ".join(violations)
+        )
+
+
+def verify_null_fill_apply_identity(engine: Engine) -> None:
+    """Refuse unless ``engine`` connects as the dedicated, least-privilege null_fill login.
+
+    The check runs as the connected role, so it sees the privileges that role really has,
+    whether granted directly, inherited through role membership, or granted to PUBLIC.
+    """
+    with engine.connect() as connection:
+        session_user, current_user = connection.execute(
+            text("SELECT session_user, current_user")
+        ).one()
+        if {str(session_user), str(current_user)} != {NULL_FILL_APPLY_LOGIN}:
+            raise NullFillCredentialError(
+                f"APPLY_DSN connects as {str(session_user)!r}, not {NULL_FILL_APPLY_LOGIN!r}; "
+                "null_fill applies only through provision_null_fill_apply_login"
+            )
+        _refuse_null_fill_privilege_violations(_null_fill_privilege_violations(connection))
 
 
 @dataclass(frozen=True)
@@ -333,10 +433,12 @@ def seed_null_fill_patient_sex(dsn: str) -> None:
 def provision_null_fill_apply_login(admin_dsn: str) -> str:
     """Create a separate least-privilege login for opted-in dim_patient.sex null_fill.
 
-    Default dq_apply remains quarantine-only. This login is non-superuser, is not a
-    member of dq_apply, and receives only column-level SELECT (patient_sk, sex) and
-    UPDATE (sex) on warehouse.dim_patient plus EXECUTE on the SECURITY DEFINER
-    apply-audit functions.
+    Default dq_apply remains quarantine-only. This login is non-superuser, belongs to no
+    role but dq_null_fill_apply (any other membership is revoked), and receives only
+    column-level SELECT (patient_sk, sex) and UPDATE (sex) on warehouse.dim_patient plus
+    EXECUTE on the SECURITY DEFINER apply-audit functions. If any other write privilege
+    remains, for example one granted to PUBLIC, it raises NullFillCredentialError and
+    rolls back, so the previous password stays valid.
     """
     engine = make_engine(admin_dsn)
     password = secrets.token_hex(16)
@@ -384,7 +486,41 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
             )
             connection.execute(
                 text(
-                    f"REVOKE dq_read, dq_audit, dq_apply FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                    f"""
+                    DO $null_fill_memberships$
+                    DECLARE
+                      m RECORD;
+                    BEGIN
+                      FOR m IN
+                        SELECT granted.rolname AS granted_role,
+                               member.rolname AS member_role,
+                               grantor.rolname AS grantor_role
+                        FROM pg_auth_members AS am
+                        JOIN pg_roles AS granted ON granted.oid = am.roleid
+                        JOIN pg_roles AS member ON member.oid = am.member
+                        LEFT JOIN pg_roles AS grantor ON grantor.oid = am.grantor
+                        WHERE member.rolname IN ('{NULL_FILL_ROLE}', '{NULL_FILL_APPLY_LOGIN}')
+                          AND NOT (
+                            granted.rolname = '{NULL_FILL_ROLE}'
+                            AND member.rolname = '{NULL_FILL_APPLY_LOGIN}'
+                          )
+                      LOOP
+                        IF m.grantor_role IS NULL THEN
+                          EXECUTE format(
+                            'REVOKE %I FROM %I CASCADE', m.granted_role, m.member_role
+                          );
+                        ELSE
+                          EXECUTE format(
+                            'REVOKE %I FROM %I GRANTED BY %I CASCADE',
+                            m.granted_role,
+                            m.member_role,
+                            m.grantor_role
+                          );
+                        END IF;
+                      END LOOP;
+                    END
+                    $null_fill_memberships$;
+                    """
                 )
             )
             connection.execute(
@@ -443,6 +579,9 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
                 )
             )
             connection.execute(text(f"GRANT {NULL_FILL_ROLE} TO {NULL_FILL_APPLY_LOGIN}"))
+            # Grants this function does not own (PUBLIC, other schemas) cannot be revoked
+            # safely here; refuse and roll back instead of returning a wider credential.
+            _refuse_null_fill_privilege_violations(_null_fill_privilege_violations(connection))
     except SQLAlchemyError:
         raise RuntimeError("Failed to provision null_fill apply login") from None
     finally:

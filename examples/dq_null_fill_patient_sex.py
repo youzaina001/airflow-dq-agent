@@ -7,7 +7,9 @@ This action modifies source rows in place and is not reversible with automatic u
 Safe defaults remain LLM_MODE=stub and APPLY_MODE=off. Set APPLY_MODE=hitl,
 TRACE_POSTGRES=true, READ_DSN, AUDIT_DSN, and a separate least-privilege APPLY_DSN
 from `provision_null_fill_apply_login` (granting only column-level SELECT on
-`patient_sk, sex` and UPDATE on `sex`). Default quarantine-only `dq_apply_login`
+`patient_sk, sex` and UPDATE on `sex`). The apply task fails without retrying
+unless APPLY_DSN connects as `dq_null_fill_apply_login` with no wider privileges;
+it never falls back to WAREHOUSE_DSN. Default quarantine-only `dq_apply_login`
 cannot execute source UPDATEs.
 """
 
@@ -17,11 +19,15 @@ import os
 from datetime import datetime, timedelta
 from typing import Any
 
-from airflow.exceptions import AirflowSkipException
+from airflow.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk import dag, task
 from sqlalchemy.exc import SQLAlchemyError
 
-from airflow_dq_agent.adoption import register_null_fill_patient_sex
+from airflow_dq_agent.adoption import (
+    NullFillCredentialError,
+    register_null_fill_patient_sex,
+    verify_null_fill_apply_identity,
+)
 from airflow_dq_agent.agent import run_proposal_agent, safe_proposal_for_xcom
 from airflow_dq_agent.airflow_hitl import AuditedApprovalOperator
 from airflow_dq_agent.apply import apply_plan
@@ -188,12 +194,21 @@ def dq_null_fill_patient_sex() -> None:
     ) -> dict[str, Any]:
         if settings.apply_mode != "hitl":
             raise AirflowSkipException("APPLY_MODE=off refuses mutation")
-        report = QualitySuiteReport.model_validate(report_data)
-        plan = RemediationPlan.model_validate(evaluation_data["plan"])
-        evaluation = EvalReport.model_validate(evaluation_data["evaluation"])
-        admission = ApplyAdmission.model_validate(admission_data)
-        apply_engine = make_engine(settings.apply_dsn or settings.warehouse_dsn)
+        # Source UPDATEs run only as the dedicated login; never fall back to WAREHOUSE_DSN.
+        if not settings.apply_dsn:
+            raise AirflowFailException(
+                "null_fill requires APPLY_DSN from provision_null_fill_apply_login"
+            )
+        apply_engine = make_engine(settings.apply_dsn)
         try:
+            try:
+                verify_null_fill_apply_identity(apply_engine)
+            except NullFillCredentialError as exc:
+                raise AirflowFailException(str(exc)) from None
+            report = QualitySuiteReport.model_validate(report_data)
+            plan = RemediationPlan.model_validate(evaluation_data["plan"])
+            evaluation = EvalReport.model_validate(evaluation_data["evaluation"])
+            admission = ApplyAdmission.model_validate(admission_data)
             result = apply_plan(
                 plan,
                 evaluation,

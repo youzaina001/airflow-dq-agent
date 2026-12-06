@@ -46,7 +46,10 @@ class ColumnContract(BaseModel):
         if dtype == "float64":
             if not isinstance(value, (int, float)) or isinstance(value, bool):
                 raise ValueError(f"{label} requires a float64 value")
-            return float(value)
+            try:
+                return float(value)
+            except OverflowError as exc:
+                raise ValueError(f"{label} cannot be represented exactly as float64") from exc
         if dtype == "utf8":
             if not isinstance(value, str):
                 raise ValueError(f"{label} requires a utf8 value")

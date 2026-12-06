@@ -152,7 +152,17 @@ def _describe_null_fill(
     qualified: str, params: Mapping[str, Any]
 ) -> tuple[str | None, str | bool | int | float | None, str]:
     column = _param_name(params, "column")
-    fill_value = _review_scalar(params.get("fill_value"))
+    raw_value = params.get("fill_value")
+    # Show the approver the typed value the UPDATE binds, not the policy literal.
+    try:
+        bound_value = (
+            get_table_contract(qualified).coerce_column_value(column, raw_value)
+            if column
+            else raw_value
+        )
+    except (KeyError, ValueError):
+        bound_value = raw_value
+    fill_value = _review_scalar(bound_value)
     target = f"{qualified}.{column}" if column else qualified
     return (
         column,
@@ -324,6 +334,10 @@ def _validate_orphans(contract: TableContract, params: dict[str, Any]) -> list[s
     return errors
 
 
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+
 def _validate_null_fill(contract: TableContract, params: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     if len(contract.primary_key) != 1:
@@ -339,6 +353,20 @@ def _validate_null_fill(contract: TableContract, params: dict[str, Any]) -> list
         coerced = contract.coerce_column_value(column_name, raw_value)
     except ValueError as exc:
         errors.append(str(exc))
+        return errors
+    dtype = contract.column(column_name).dtype
+    if dtype == "int64" and not _INT64_MIN <= coerced <= _INT64_MAX:
+        errors.append(f"{contract.table}.{column_name} fill_value is outside the int64 range")
+        return errors
+    if (
+        dtype == "float64"
+        and isinstance(raw_value, int)
+        and math.isfinite(coerced)
+        and int(coerced) != raw_value
+    ):
+        errors.append(
+            f"{contract.table}.{column_name} fill_value cannot be represented exactly as float64"
+        )
         return errors
     if isinstance(coerced, float) and not math.isfinite(coerced):
         errors.append(f"{contract.table}.{column_name} fill_value must be finite")

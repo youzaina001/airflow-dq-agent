@@ -739,7 +739,11 @@ def _load_null_fill_dag(
     class AirflowSkipException(Exception):
         pass
 
+    class AirflowFailException(Exception):
+        pass
+
     exceptions_module.AirflowSkipException = AirflowSkipException
+    exceptions_module.AirflowFailException = AirflowFailException
     sdk_module = types.ModuleType("airflow.sdk")
     tasks: dict[str, Callable[..., Any]] = {}
     edges: set[tuple[str, str]] = set()
@@ -1050,3 +1054,101 @@ def test_provision_null_fill_apply_login_never_leaks_password_in_sql_or_errors(
     assert exc_info.value.__suppress_context__ is True
     assert disposed is True
     assert any("set_config('dq.null_fill_pw'" in sql for sql in seen_sql)
+
+
+# --- PR #170 adversarial review findings ---
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    [9007199254740993, 2**63 + 1, 10**400],
+)
+def test_null_fill_rejects_float_fill_values_the_bind_would_change(raw_value: int) -> None:
+    action = get_governed_action("null_fill")
+    errors = action.validate_params(
+        "fact_orders", {"column": "total_amount", "fill_value": raw_value}
+    )
+    assert any("exactly" in err for err in errors), errors
+    spec = CheckSpec(
+        check_id="fact_orders.total_amount.lossy_fill",
+        table="fact_orders",
+        column="total_amount",
+        dimension=Dimension.COMPLETENESS,
+        description="lossy fill_value must not register",
+        policies=[CheckPolicy(action_id="null_fill", parameters={"fill_value": raw_value})],
+    )
+    with pytest.raises(ValueError, match="exactly"):
+        register_check(spec)
+    assert spec.check_id not in CHECK_SPECS
+
+
+@pytest.mark.parametrize("raw_value", [2**63, -(2**63) - 1])
+def test_null_fill_rejects_int64_fill_values_outside_the_column_range(raw_value: int) -> None:
+    action = get_governed_action("null_fill")
+    errors = action.validate_params(
+        "fact_orders", {"column": "customer_sk", "fill_value": raw_value}
+    )
+    assert any("int64 range" in err for err in errors), errors
+
+
+def test_null_fill_review_shows_the_exact_value_the_update_binds() -> None:
+    action = get_governed_action("null_fill")
+    params = {"column": "total_amount", "fill_value": 3}
+    assert action.validate_params("fact_orders", params) == []
+    details = action.describe_review("fact_orders", params)
+    step = action.render(table="fact_orders", params=params, run_id="run-1")
+    assert step.params["fill_value"] == 3.0
+    assert isinstance(details.fill_value, float)
+    assert details.fill_value == step.params["fill_value"]
+    assert repr(step.params["fill_value"]) in details.effect
+
+
+def test_null_fill_apply_task_refuses_any_login_but_the_dedicated_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, tasks, _, _ = _load_null_fill_dag(monkeypatch, apply_mode="hitl")
+    fail_exc = sys.modules["airflow.exceptions"].AirflowFailException
+    applied: list[object] = []
+    monkeypatch.setattr(module, "apply_plan", lambda *a, **k: applied.append(a))
+
+    class _Engine:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+            self.disposed = False
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    engines: list[_Engine] = []
+
+    def _make_engine(dsn: str) -> _Engine:
+        engines.append(_Engine(dsn))
+        return engines[-1]
+
+    monkeypatch.setattr(module, "make_engine", _make_engine)
+
+    monkeypatch.setattr(module.settings, "apply_dsn", None)
+    with pytest.raises(fail_exc, match="APPLY_DSN"):
+        tasks["apply_after_admission_task"]({}, {}, {})
+    assert engines == []
+
+    from airflow_dq_agent.adoption import NullFillCredentialError
+
+    def _refuse(engine: object) -> None:
+        raise NullFillCredentialError("connected as dq, not dq_null_fill_apply_login")
+
+    monkeypatch.setattr(module.settings, "apply_dsn", module.settings.warehouse_dsn)
+    monkeypatch.setattr(module, "verify_null_fill_apply_identity", _refuse)
+    with pytest.raises(fail_exc, match="dq_null_fill_apply_login"):
+        tasks["apply_after_admission_task"]({}, {}, {})
+    assert [engine.dsn for engine in engines] == [module.settings.warehouse_dsn]
+    assert all(engine.disposed for engine in engines)
+    assert applied == []
+
+
+def test_null_fill_docs_cover_pending_approvals_and_the_required_login() -> None:
+    doc = (REPO / "docs" / "null-fill-policy.md").read_text(encoding="utf-8")
+    assert "## Upgrading with approvals in progress" in doc
+    assert "re-run" in doc.lower() and "fresh review" in doc
+    assert "APPLY_DSN" in doc and "dq_null_fill_apply_login" in doc
+    assert "disposable" in doc and "TRUNCATE" in doc

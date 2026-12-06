@@ -18,7 +18,7 @@ Every `null_fill` Check Policy enforces:
 1. `dimension` must be `completeness`.
 2. Target table must be in `null_fill.allowed_tables` and have a single-column primary key.
 3. Target column cannot be part of the primary key.
-4. `fill_value` cannot be `NULL`, must coerce to the declared column `dtype`, and must belong to `allowed_values` when declared.
+4. `fill_value` cannot be `NULL`, must coerce to the declared column `dtype`, and must belong to `allowed_values` when declared. An `int64` value must fit the 64-bit range, and an integer for a `float64` column must convert to a float exactly (for example, `9007199254740993` is refused). The review shows the same typed value the `UPDATE` binds.
 5. Candidate proposals can only name `action_id: "null_fill"` and cite failed-check `QualityEvidence`; the compiler derives the target column and fixed fill value from the Check Policy and binds both into the `ApprovalReview` fingerprint.
 6. Human approval review explicitly renders `Source UPDATE` in place, the target table and column, the fixed fill value, exact target count and `target_fingerprint`, and non-reversibility (`Not reversible: modifies source rows in place with no automatic undo.`). Shadow Review text renders the same `Source UPDATE` effect, exact target count, non-reversibility, and plan, review, and evaluation fingerprints (`target_fingerprint` is carried in the `ApprovalReview` JSON payload).
 
@@ -31,7 +31,25 @@ Every `null_fill` Check Policy enforces:
 - Column-level `SELECT (patient_sk, sex)` and `UPDATE (sex)` on `warehouse.dim_patient` (no table-level `UPDATE`, no other columns, no other tables, no `INSERT` or `DELETE`)
 - `EXECUTE` on the `SECURITY DEFINER` apply-audit functions (`dq.record_apply_result`, `dq.admission_consumed`, `dq.committed_apply_result`) with no direct `dq` table or sequence grants
 
+Provisioning revokes every other role membership of both roles, including inherited ones such as `pg_write_all_data`. It then checks, inside the same transaction, that the login can change nothing but `warehouse.dim_patient.sex`. If another write privilege remains, for example one granted to `PUBLIC` or on a schema outside `warehouse` and `dq`, it raises `NullFillCredentialError`, rolls back, and leaves the previous password in place. Remove that grant and run it again.
+
+Set `APPLY_DSN` to the DSN this function returns. The apply task in `examples/dq_null_fill_patient_sex.py` never falls back to `WAREHOUSE_DSN`. Before it reads the admission, it connects with `APPLY_DSN`, confirms the session is `dq_null_fill_apply_login`, and runs the same privilege check. A missing `APPLY_DSN`, any other login (the warehouse owner, `dq_apply_login`), or a widened login fails the task without retrying and without touching source rows. The stock `docker-compose.yaml` defaults `APPLY_DSN` to the warehouse owner, so that default is refused.
+
 Default `dq_apply_login` remains quarantine-only and is denied `UPDATE` on `warehouse.dim_patient`.
+
+## Disposable Seed Data
+
+`seed_null_fill_patient_sex(dsn)` runs `TRUNCATE warehouse.dim_patient, warehouse.dim_site` before inserting its five patients and two sites. Point it only at a disposable database, never at a warehouse that holds real rows in those tables.
+
+## Upgrading with approvals in progress
+
+This release adds `column`, `fill_value`, `effect_kind`, `effect`, and `reversibility` to every `ApprovalReview` item, which changes the review fingerprint that apply admission recomputes. An approval recorded before the upgrade, for any action including quarantine, no longer matches and admission refuses it. Nothing is applied in that case.
+
+1. Before deploying, let pending HITL approvals finish, or reject them in Airflow.
+2. Deploy the upgrade.
+3. Re-run each affected DAG so it prepares a fresh review with the new fields, then approve that review.
+
+Approvals made after the upgrade are admitted normally.
 
 ## Verification
 
@@ -46,3 +64,5 @@ Run the real PostgreSQL and Airflow 3.4.0 Compose proof (live privilege matrix, 
 ```bash
 make compose-hitl-null-fill
 ```
+
+The proof always runs in its own Compose project named `dq-null-fill-proof-<time>-<pid>`, never in the checkout's standard project, because it truncates the seeded tables, the quarantine rows, and the Apply Log. It refuses a name without the `dq-null-fill-proof-` prefix or a project that already has containers or volumes. On exit it removes only that project and its volumes. Set `DQ_NULL_FILL_PROOF_KEEP=1` to stop the project and keep it for inspection instead. The proof still binds host ports `8080` and `5433`, so stop any other stack that uses them first.

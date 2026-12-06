@@ -8,6 +8,24 @@ trap 'printf "null_fill HITL proof failed at line %s\n" "$LINENO" >&2' ERR
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# The proof truncates seeded tables, quarantine rows, and the Apply Log, then removes
+# volumes on exit. It therefore runs only in a fresh project it names and owns, never in
+# the checkout's standard project or one named by COMPOSE_PROJECT_NAME.
+PROJECT="${DQ_NULL_FILL_PROOF_PROJECT:-dq-null-fill-proof-$(date -u +%H%M%S)-$$}"
+if [[ ! "$PROJECT" =~ ^dq-null-fill-proof-[a-z0-9][a-z0-9-]*$ ]]; then
+  echo "refusing Compose project '$PROJECT': the null_fill proof owns only dq-null-fill-proof-* projects" >&2
+  exit 2
+fi
+if [[ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" \
+  || -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")" ]]; then
+  echo "refusing Compose project '$PROJECT': it already has containers or volumes" >&2
+  exit 2
+fi
+unset COMPOSE_PROJECT_NAME
+CREATED=0
+compose() { docker compose --project-name "$PROJECT" --env-file /dev/null "$@"; }
+echo "Compose proof project $PROJECT"
+
 unset REGISTRY_PATH
 export LLM_MODE=stub
 export APPLY_MODE=hitl
@@ -31,7 +49,14 @@ MARKER_HOST="traces/.null-fill-crash-once"
 
 cleanup() {
   local rc=$?
-  docker compose down -v --remove-orphans >/dev/null 2>&1 || true
+  if [[ "$CREATED" == 1 ]]; then
+    if [[ "${DQ_NULL_FILL_PROOF_KEEP:-0}" == 1 ]]; then
+      compose stop >/dev/null 2>&1 || true
+      echo "kept Compose project $PROJECT (stopped, volumes retained)" >&2
+    else
+      compose down -v --remove-orphans >/dev/null 2>&1 || true
+    fi
+  fi
   if [[ -n "$DAILY_BAK" && -f "$DAILY_BAK" ]]; then
     mv -f "$DAILY_BAK" "$DAILY_DAG" || true
   fi
@@ -102,13 +127,14 @@ poll_until() {
   done
 }
 
-docker compose up -d --build warehouse
-poll_until 120 2 "warehouse" docker compose exec -T warehouse pg_isready -U dq -d warehouse \
-  || { docker compose logs --no-color --tail=80 warehouse >&2 || true; exit 1; }
+CREATED=1
+compose up -d --build warehouse
+poll_until 120 2 "warehouse" compose exec -T warehouse pg_isready -U dq -d warehouse \
+  || { compose logs --no-color --tail=80 warehouse >&2 || true; exit 1; }
 
-docker compose build airflow-scheduler
+compose build airflow-scheduler
 provision_out="$(
-  docker compose run -T --rm --no-deps --entrypoint python airflow-scheduler - <<'PY'
+  compose run -T --rm --no-deps --entrypoint python airflow-scheduler - <<'PY'
 from airflow_dq_agent.adoption import (
     apply_governance_schema,
     provision_null_fill_apply_login,
@@ -128,13 +154,13 @@ print(f"APPLY_DSN={null_fill_dsn}")
 PY
 )"
 eval "$(printf '%s\n' "$provision_out" | grep -E '^(READ_DSN|AUDIT_DSN|QUARANTINE_APPLY_DSN|APPLY_DSN)=')"
-export READ_DSN AUDIT_DSN APPLY_DSN
+export READ_DSN AUDIT_DSN APPLY_DSN QUARANTINE_APPLY_DSN
 
 # Prove live PostgreSQL privilege matrix before any DAG run starts.
-docker compose run -T --rm --no-deps --entrypoint python \
-  -e "READ_DSN=$READ_DSN" \
-  -e "QUARANTINE_APPLY_DSN=$QUARANTINE_APPLY_DSN" \
-  -e "APPLY_DSN=$APPLY_DSN" \
+compose run -T --rm --no-deps --entrypoint python \
+  -e READ_DSN \
+  -e QUARANTINE_APPLY_DSN \
+  -e APPLY_DSN \
   airflow-scheduler - <<'PY'
 import os
 from sqlalchemy import text
@@ -211,22 +237,22 @@ finally:
 PY
 
 # Recreate Airflow processes with the opted-in DAG, null_fill credentials, and crash hook.
-docker compose up -d --build --force-recreate
+compose up -d --build --force-recreate
 
 dag_registered() {
-  docker compose exec -T airflow-scheduler airflow dags list 2>/dev/null | grep -F "$DAG_ID" >/dev/null
+  compose exec -T airflow-scheduler airflow dags list 2>/dev/null | grep -F "$DAG_ID" >/dev/null
 }
 
 dag_ready_timeout_seconds="${DAG_READY_TIMEOUT_SECONDS:-180}"
 poll_until "$dag_ready_timeout_seconds" 5 "DAG $DAG_ID" dag_registered \
   || {
-    docker compose ps >&2 || true
-    docker compose logs --no-color --tail=120 airflow-dag-processor airflow-scheduler >&2 || true
+    compose ps >&2 || true
+    compose logs --no-color --tail=120 airflow-dag-processor airflow-scheduler >&2 || true
     exit 1
   }
 
 api_curl() {
-  docker compose exec -T airflow-apiserver curl -sS "$@"
+  compose exec -T airflow-apiserver curl -sS "$@"
 }
 
 api_curl_code() {
@@ -244,7 +270,7 @@ api_ready() {
 }
 
 poll_until 180 3 "Airflow API" api_ready \
-  || { docker compose logs --no-color --tail=80 airflow-apiserver >&2 || true; exit 1; }
+  || { compose logs --no-color --tail=80 airflow-apiserver >&2 || true; exit 1; }
 
 token=""
 fetch_token() {
@@ -264,11 +290,11 @@ fetch_token() {
 }
 
 poll_until 180 3 "Airflow JWT for user airflow" fetch_token \
-  || { docker compose logs --no-color --tail=80 airflow-apiserver >&2 || true; exit 1; }
+  || { compose logs --no-color --tail=80 airflow-apiserver >&2 || true; exit 1; }
 auth_header="Authorization: Bearer $token"
 
 psql_wh() {
-  docker compose exec -T warehouse psql -U dq -d warehouse -Atc "$1"
+  compose exec -T warehouse psql -U dq -d warehouse -Atc "$1"
 }
 
 psql_wh "TRUNCATE dq.quarantine_rows RESTART IDENTITY; TRUNCATE dq.apply_log RESTART IDENTITY;" >/dev/null
@@ -287,7 +313,7 @@ wait_for_hitl() {
   poll_until 180 3 "HITL detail for $run_id" hitl_details_ready "$run_id" \
     || {
       printf '%s\n' "${HTTP_BODY:-}" >&2 || true
-      docker compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$run_id" >&2 || true
+      compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$run_id" >&2 || true
       exit 1
     }
 }
@@ -397,7 +423,7 @@ dag_run_terminal() {
     success|skipped) return 0 ;;
     failed)
       echo "DAG run $run_id failed; task states:" >&2
-      docker compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$run_id" >&2 || true
+      compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$run_id" >&2 || true
       exit 1
       ;;
     *) return 1 ;;
@@ -423,18 +449,18 @@ wait_dag_success() {
   poll_until 240 3 "DAG run $run_id success after crash/retry" dag_run_success "$run_id" \
     || {
       echo "DAG run $run_id ended in state ${DAG_STATE:-unknown}; task states:" >&2
-      docker compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$run_id" >&2 || true
+      compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$run_id" >&2 || true
       psql_wh "SELECT seq, kind, body ->> 'quality_run_id' FROM dq.traces ORDER BY seq DESC LIMIT 20" >&2 || true
       exit 1
     }
 }
 
-docker compose exec -T airflow-scheduler airflow dags unpause "$DAG_ID"
+compose exec -T airflow-scheduler airflow dags unpause "$DAG_ID"
 token_hex="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 
 # --- 1. Reject ---
 reject_run="reject-null-fill-${token_hex}"
-docker compose exec -T airflow-scheduler airflow dags trigger "$DAG_ID" --run-id "$reject_run"
+compose exec -T airflow-scheduler airflow dags trigger "$DAG_ID" --run-id "$reject_run"
 wait_for_hitl "$reject_run"
 assert_hitl_review_body
 reject_qid="$(quality_run_id_for "$reject_run")"
@@ -455,7 +481,7 @@ assert_non_mutating_outcome "$reject_qid" "human_rejected" "1"
 
 # --- 2. Timeout ---
 timeout_run="timeout-null-fill-${token_hex}"
-docker compose exec -T airflow-scheduler airflow dags trigger "$DAG_ID" --run-id "$timeout_run"
+compose exec -T airflow-scheduler airflow dags trigger "$DAG_ID" --run-id "$timeout_run"
 wait_for_hitl "$timeout_run"
 assert_hitl_review_body
 timeout_qid="$(quality_run_id_for "$timeout_run")"
@@ -466,7 +492,7 @@ timeout_wait=$((DQ_HITL_TIMEOUT_SECONDS + 60))
 poll_until "$timeout_wait" 5 "human_timed_out trace" timeout_trace_found \
   || {
     psql_wh "SELECT seq, kind, body ->> 'quality_run_id' FROM dq.traces ORDER BY seq DESC LIMIT 20" >&2 || true
-    docker compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$timeout_run" >&2 || true
+    compose exec -T airflow-scheduler airflow tasks states-for-dag-run "$DAG_ID" "$timeout_run" >&2 || true
     exit 1
   }
 wait_dag_terminal "$timeout_run"
@@ -487,7 +513,7 @@ spec.loader.exec_module(module)
 print(module.fresh_run_id(set(), token=uuid.uuid4().hex))
 PY
 )"
-docker compose exec -T airflow-scheduler airflow dags trigger "$DAG_ID" --run-id "$approve_run"
+compose exec -T airflow-scheduler airflow dags trigger "$DAG_ID" --run-id "$approve_run"
 wait_for_hitl "$approve_run"
 assert_hitl_review_body
 approve_qid="$(quality_run_id_for "$approve_run")"

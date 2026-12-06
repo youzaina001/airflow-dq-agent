@@ -61,6 +61,10 @@ class _AirflowSkipException(Exception):
     pass
 
 
+class _AirflowFailException(Exception):
+    pass
+
+
 _WAITING_DIM_PATIENT_LOCK_SQL = """
 SELECT count(*)
 FROM pg_locks AS held
@@ -162,6 +166,7 @@ def _load_null_fill_dag(
 
     exceptions_module = types.ModuleType("airflow.exceptions")
     exceptions_module.AirflowSkipException = _AirflowSkipException
+    exceptions_module.AirflowFailException = _AirflowFailException
     sdk_module = types.ModuleType("airflow.sdk")
     tasks: dict[str, Callable[..., Any]] = {}
 
@@ -1636,4 +1641,85 @@ def test_null_fill_post_commit_retry_and_concurrent_race_recover_without_second_
         for err in [e for e in errors if e is not None]:
             assert isinstance(err, PermissionError)
     finally:
+        owner.dispose()
+
+
+def test_null_fill_login_identity_and_inherited_privileges_fail_closed(
+    required_warehouse_dsn: str,
+    isolated_null_fill_catalog: None,
+) -> None:
+    """PR #170 review: the apply login must be the dedicated one, with nothing inherited."""
+    from airflow_dq_agent.adoption import (
+        NULL_FILL_APPLY_LOGIN,
+        NULL_FILL_ROLE,
+        NullFillCredentialError,
+        provision_null_fill_apply_login,
+        verify_null_fill_apply_identity,
+    )
+
+    restricted, null_fill_dsn = _provision_null_fill_env(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
+    engines: list[Any] = []
+
+    def _engine(dsn: str) -> Any:
+        engines.append(make_engine(dsn))
+        return engines[-1]
+
+    def _member(role: str) -> bool:
+        with owner.connect() as conn:
+            return bool(
+                conn.execute(
+                    text("SELECT pg_has_role(:login, :role, 'MEMBER')"),
+                    {"login": NULL_FILL_APPLY_LOGIN, "role": role},
+                ).scalar_one()
+            )
+
+    try:
+        verify_null_fill_apply_identity(_engine(null_fill_dsn))
+        for wrong_dsn in (required_warehouse_dsn, restricted.apply_dsn, restricted.read_dsn):
+            with pytest.raises(NullFillCredentialError, match=NULL_FILL_APPLY_LOGIN):
+                verify_null_fill_apply_identity(_engine(wrong_dsn))
+
+        with owner.begin() as conn:
+            conn.execute(text("CREATE ROLE dq_stray_writer NOLOGIN"))
+            conn.execute(text("GRANT UPDATE, DELETE ON warehouse.dim_site TO dq_stray_writer"))
+            conn.execute(text(f"GRANT dq_stray_writer TO {NULL_FILL_APPLY_LOGIN}"))
+            conn.execute(text(f"GRANT pg_write_all_data TO {NULL_FILL_ROLE}"))
+        with pytest.raises(NullFillCredentialError) as inherited:
+            verify_null_fill_apply_identity(_engine(null_fill_dsn))
+        assert "dq_stray_writer" in str(inherited.value)
+        assert "warehouse.dim_site" in str(inherited.value)
+
+        rotated_dsn = provision_null_fill_apply_login(required_warehouse_dsn)
+        assert _member("dq_stray_writer") is False
+        assert _member("pg_write_all_data") is False
+        assert _member(NULL_FILL_ROLE) is True
+        rotated = _engine(rotated_dsn)
+        verify_null_fill_apply_identity(rotated)
+        _privilege_denied(rotated, "UPDATE warehouse.dim_site SET region = 'X' WHERE site_sk = 1")
+        _privilege_denied(rotated, "DELETE FROM warehouse.dim_site WHERE site_sk = 1")
+
+        with owner.begin() as conn:
+            conn.execute(text("GRANT UPDATE ON warehouse.dim_site TO PUBLIC"))
+        with pytest.raises(NullFillCredentialError, match=r"warehouse\.dim_site") as refused:
+            provision_null_fill_apply_login(required_warehouse_dsn)
+        assert "postgresql" not in str(refused.value)
+        with pytest.raises(NullFillCredentialError, match=r"warehouse\.dim_site"):
+            verify_null_fill_apply_identity(rotated)
+        with rotated.connect() as conn:
+            assert conn.execute(text("SELECT current_user")).scalar_one() == NULL_FILL_APPLY_LOGIN
+    finally:
+        with owner.begin() as conn:
+            conn.execute(text("REVOKE UPDATE ON warehouse.dim_site FROM PUBLIC"))
+            conn.execute(text(f"REVOKE pg_write_all_data FROM {NULL_FILL_ROLE}"))
+            conn.execute(
+                text(
+                    "DO $$ BEGIN "
+                    "IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dq_stray_writer') THEN "
+                    "DROP OWNED BY dq_stray_writer; DROP ROLE dq_stray_writer; "
+                    "END IF; END $$"
+                )
+            )
+        for engine in engines:
+            engine.dispose()
         owner.dispose()
