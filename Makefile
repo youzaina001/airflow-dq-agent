@@ -10,7 +10,7 @@ export WAREHOUSE_DSN ?= postgresql+psycopg://dq:dq@localhost:5433/warehouse
 export TRACES_DIR ?= traces
 OCR ?= ocr
 
-.PHONY: help up down logs seed test eval integration demo lint fmt format typecheck check install hooks ci catalog compose-smoke compose-shadow review-preview review review-branch compose-hitl
+.PHONY: help up down logs seed test eval integration demo lint fmt format typecheck check install hooks ci catalog compose-smoke compose-shadow review-preview review review-branch compose-hitl compose-hitl-null-fill
 
 help:
 	@echo "make install   - editable install with dev extras (no Airflow); enable commit-msg hook"
@@ -28,6 +28,7 @@ help:
 	@echo "make compose-smoke - deterministic stub/shadow Compose DAG smoke test"
 	@echo "make compose-shadow - configured CLI and actual Airflow shadow proof"
 	@echo "make compose-hitl  - actual Airflow Reject/Timeout/crash-retry proof"
+	@echo "make compose-hitl-null-fill - actual Airflow opted-in null_fill HITL proof"
 	@echo "make review-preview - list files OCR would review (no LLM call)"
 	@echo "make review    - AI-review the workspace diff via OpenCodeReview"
 	@echo "make review-branch - AI-review the current branch vs origin/master"
@@ -78,6 +79,9 @@ compose-shadow:
 compose-hitl:
 	bash scripts/compose-hitl-reject-timeout.sh
 	bash scripts/compose-hitl-crash-retry.sh
+
+compose-hitl-null-fill:
+	bash scripts/compose-hitl-null-fill.sh
 
 lint:
 	$(PYTHON) -m ruff check src tests dags examples evals scripts

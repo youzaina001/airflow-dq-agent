@@ -1,4 +1,5 @@
 from airflow_dq_agent.contracts.models import (
+    ActionEffectKind,
     ApplyAdmission,
     ApprovalReview,
     ApprovalReviewItem,
@@ -32,6 +33,7 @@ from airflow_dq_agent.contracts.tables import (
 
 __all__ = [
     "TABLE_CONTRACTS",
+    "ActionEffectKind",
     "ApplyAdmission",
     "ApprovalReview",
     "ApprovalReviewItem",

@@ -50,16 +50,19 @@ def render_shadow_review(prepared: Mapping[str, Any]) -> str:
             action = get_governed_action(item.action_id)
             lines.append(f"Table: {get_table_contract(item.table).qualified}")
             lines.append(f"Failed checks: {', '.join(item.evidence_check_ids)}")
-            lines.append(f"Proposed effect: {action.metadata.description}")
+            lines.append(f"Proposed effect: {item.effect or action.metadata.description}")
             lines.append(f"Exact target count: {item.target_count}")
             if item.target_membership == "duplicate_extras_keep_min_pk":
                 lines.append(
                     f"Target membership: {target_membership_label(item.target_membership)}"
                 )
             lines.append(f"Risk: {action.metadata.destructive_rank.value}")
-            lines.append(
-                "Reversibility: " + ("reversible" if item.reversible else "not reversible")
-            )
+            if item.reversible:
+                lines.append("Reversibility: reversible")
+            elif item.reversibility:
+                lines.append(f"Reversibility: not reversible ({item.reversibility})")
+            else:
+                lines.append("Reversibility: not reversible")
     for blocked_item in plan.items:
         if not isinstance(blocked_item, NonExecutablePlanItem):
             continue
@@ -94,11 +97,26 @@ def render_shadow_review(prepared: Mapping[str, Any]) -> str:
         lines.append("Blocked: " + "; ".join(str(reason) for reason in reasons))
     lines.append(f"Expiry guidance: {review.expiry_guidance}")
     if review.evaluation_passed and review.items:
-        lines.append(
-            "Next: the Shadow Review was recorded. No Human Decision or Apply Admission "
-            "was created. Quarantine copies rows into dq.quarantine_rows and does not "
-            "repair source data."
-        )
+        has_source_update = any(item.effect_kind == "source_update" for item in review.items)
+        has_quarantine_copy = any(item.effect_kind == "quarantine_copy" for item in review.items)
+        if has_source_update and not has_quarantine_copy:
+            lines.append(
+                "Next: the Shadow Review was recorded. No Human Decision or Apply Admission "
+                "was created. This plan proposes an in-place source UPDATE; no source rows "
+                "were changed."
+            )
+        elif has_source_update and has_quarantine_copy:
+            lines.append(
+                "Next: the Shadow Review was recorded. No Human Decision or Apply Admission "
+                "was created. This plan proposes both an in-place source UPDATE and quarantine "
+                "copies; no warehouse rows were changed."
+            )
+        else:
+            lines.append(
+                "Next: the Shadow Review was recorded. No Human Decision or Apply Admission "
+                "was created. Quarantine copies rows into dq.quarantine_rows and does not "
+                "repair source data."
+            )
     elif review.evaluation_passed:
         lines.append(
             "Next: no remediation is required. No Human Decision or Apply Admission was created."

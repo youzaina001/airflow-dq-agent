@@ -1,0 +1,43 @@
+# Opted-in governed null_fill Check Policy example (in-place source UPDATE).
+# Not loaded by the default demo, dags/dq_daily.py, or dq-agent setup.
+# Executing source updates requires a separate column-UPDATE credential
+# (provision_null_fill_apply_login); default dq_apply remains quarantine-only.
+#
+# Load programmatically:
+#   from airflow_dq_agent import load_registry
+#   load_registry("examples/null_fill_patient_sex.yaml")
+#
+# Preview with Shadow Review (never mutates):
+#   dq-agent shadow --registry examples/null_fill_patient_sex.yaml
+tables:
+  - table: dim_patient
+    grain: one row per patient_sk
+    description: Synthetic subjects for opted-in governed null_fill remediation. No real PII.
+    primary_key: [patient_sk]
+    columns:
+      - name: patient_sk
+        dtype: int64
+        unique: true
+      - name: subject_id
+        dtype: utf8
+        unique: true
+      - name: site_sk
+        dtype: int64
+      - name: sex
+        dtype: utf8
+        nullable: true
+        allowed_values: [M, F, U]
+      - name: birth_year
+        dtype: int64
+      - name: enrolled_on
+        dtype: date
+checks:
+  - check_id: dim_patient.sex.completeness
+    table: dim_patient
+    column: sex
+    dimension: completeness
+    description: sex must be present
+    policies:
+      - action_id: null_fill
+        parameters:
+          fill_value: U
