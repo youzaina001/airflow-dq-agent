@@ -7,6 +7,7 @@ resolution, and execution cross this one seam instead of switching on action IDs
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -260,6 +261,8 @@ class GovernedAction:
                 reversibility = "Not reversible: no automatic undo."
         elif not self.mutates:
             reversibility = "No warehouse mutation; nothing to reverse."
+        elif self.mutates_source:
+            reversibility = "Reversible: source updates can be undone."
         else:
             reversibility = (
                 "Reversible: copies rows into dq.quarantine_rows without modifying source rows."
@@ -337,6 +340,9 @@ def _validate_null_fill(contract: TableContract, params: dict[str, Any]) -> list
     except ValueError as exc:
         errors.append(str(exc))
         return errors
+    if isinstance(coerced, float) and not math.isfinite(coerced):
+        errors.append(f"{contract.table}.{column_name} fill_value must be finite")
+        return errors
     allowed_values = contract.column(column_name).allowed_values
     if allowed_values is not None and coerced not in allowed_values:
         errors.append(
@@ -405,10 +411,13 @@ def _derive_null_fill(
     if spec.dimension is not Dimension.COMPLETENESS:
         raise ValueError("null_fill policy requires a completeness check")
     _single_pk(contract)
-    return {
-        **params,
-        "column": _require_column(spec, "null-fill policy does not name a target column"),
-    }
+    column = _require_column(spec, "null-fill policy does not name a target column")
+    derived = {**params, "column": column}
+    raw_value = derived.get("fill_value")
+    if isinstance(raw_value, date):
+        contract.coerce_column_value(column, raw_value)
+        derived["fill_value"] = raw_value.isoformat()
+    return derived
 
 
 def _quarantine_queries(

@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.apply import ApplyResult, apply_plan
@@ -41,11 +41,16 @@ from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, ColumnContract
 from airflow_dq_agent.evals import evaluate_plan, evaluate_proposal
 from airflow_dq_agent.hitl import audit_then_complete_approval
 from airflow_dq_agent.planning import compile_remediation_plan
-from airflow_dq_agent.planning.admission import AdmissionExpiredError
+from airflow_dq_agent.planning.admission import AdmissionExpiredError, create_apply_admission
+from airflow_dq_agent.planning.integrity import (
+    admission_payload_fingerprint,
+    evaluation_payload_fingerprint,
+    plan_payload_fingerprint,
+)
 from airflow_dq_agent.planning.targets import PostgresTargetSetResolver
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy, CheckSpec, register_check
 from airflow_dq_agent.traces import append_event
-from airflow_dq_agent.warehouse.db import make_engine
+from airflow_dq_agent.warehouse.db import WarehouseBinding, make_engine
 
 EXAMPLE_DAG = Path(__file__).resolve().parents[2] / "examples" / "dq_null_fill_patient_sex.py"
 _HEX_IDENTIFIER = re.compile(r"\b[0-9a-fA-F]{32,}\b")
@@ -419,15 +424,23 @@ def test_null_fill_least_privilege_credential_matrix(
                 is False
             )
 
-        # Default quarantine apply login stays unable to mutate source tables.
-        _privilege_denied(
-            quarantine_apply,
-            "UPDATE warehouse.dim_patient SET sex = 'U' WHERE patient_sk = 501",
-        )
-        _privilege_denied(
-            read_engine,
-            "UPDATE warehouse.dim_patient SET sex = 'U' WHERE patient_sk = 501",
-        )
+        # Default quarantine, read, and audit logins stay unable to mutate source tables.
+        audit_engine = make_engine(restricted.audit_dsn)
+        try:
+            _privilege_denied(
+                quarantine_apply,
+                "UPDATE warehouse.dim_patient SET sex = 'U' WHERE patient_sk = 501",
+            )
+            _privilege_denied(
+                read_engine,
+                "UPDATE warehouse.dim_patient SET sex = 'U' WHERE patient_sk = 501",
+            )
+            _privilege_denied(
+                audit_engine,
+                "UPDATE warehouse.dim_patient SET sex = 'U' WHERE patient_sk = 501",
+            )
+        finally:
+            audit_engine.dispose()
 
         # null_fill apply login is denied other columns, other tables, INSERT/DELETE, quarantine, and audit.
         for denied_sql in (
@@ -448,8 +461,60 @@ def test_null_fill_least_privilege_credential_matrix(
             "INSERT INTO dq.traces (trace_id, kind, body) VALUES ('forged', 'apply_succeeded', '{}')",
             "SELECT count(*) FROM dq.apply_log",
             "INSERT INTO dq.apply_log (run_id, action_id, table_name) VALUES ('r', 'null_fill', 'dim_patient')",
+            "UPDATE dq.apply_log SET rowcount = 0",
+            "DELETE FROM dq.apply_log",
         ):
             _privilege_denied(null_fill_apply, denied_sql)
+
+        # Re-running provision_null_fill_apply_login rotates password and strips broadened grants.
+        from airflow_dq_agent.adoption import NULL_FILL_ROLE, provision_null_fill_apply_login
+
+        with owner.begin() as conn:
+            conn.execute(text(f"ALTER ROLE {NULL_FILL_ROLE} WITH CREATEDB"))
+            conn.execute(text(f"GRANT CREATE ON SCHEMA warehouse TO {NULL_FILL_ROLE}"))
+            conn.execute(
+                text(f"GRANT UPDATE (subject_id) ON warehouse.dim_patient TO {NULL_FILL_ROLE}")
+            )
+        rotated_dsn = provision_null_fill_apply_login(required_warehouse_dsn)
+        old_engine = make_engine(null_fill_dsn)
+        rotated_engine = make_engine(rotated_dsn)
+        try:
+            with pytest.raises(OperationalError), old_engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            with owner.connect() as conn:
+                assert (
+                    conn.execute(
+                        text("SELECT rolcreatedb FROM pg_roles WHERE rolname = :r"),
+                        {"r": NULL_FILL_ROLE},
+                    ).scalar_one()
+                    is False
+                )
+                assert (
+                    conn.execute(
+                        text("SELECT has_schema_privilege(:r, 'warehouse', 'CREATE')"),
+                        {"r": NULL_FILL_APPLY_LOGIN},
+                    ).scalar_one()
+                    is False
+                )
+                assert (
+                    conn.execute(
+                        text(
+                            "SELECT has_column_privilege(:r, 'warehouse.dim_patient', 'subject_id', 'UPDATE')"
+                        ),
+                        {"r": NULL_FILL_APPLY_LOGIN},
+                    ).scalar_one()
+                    is False
+                )
+            with rotated_engine.connect() as conn:
+                assert (
+                    conn.execute(
+                        text("SELECT count(patient_sk) FROM warehouse.dim_patient")
+                    ).scalar_one()
+                    == 5
+                )
+        finally:
+            old_engine.dispose()
+            rotated_engine.dispose()
     finally:
         owner.dispose()
         read_engine.dispose()
@@ -494,13 +559,17 @@ def test_approved_null_fill_end_to_end_updates_only_target_pks_and_records_linea
         assert "count=2" in review_body
         assert "quarantine" not in review_body.lower()
 
+        assert (
+            proposal_payload["root_cause_hypothesis"]
+            == "Model-authored narrative is not retained in durable task data."
+        )
         for payload in (report_payload, proposal_payload, candidate_payload, evaluated_payload):
             cleaned = _ISO_TIMESTAMP.sub("", _HEX_IDENTIFIER.sub("", json.dumps(payload)))
             assert "sample_failures" not in cleaned
             assert "SUBJ-0501" not in cleaned
             assert "SUBJ-0504" not in cleaned
-            assert "501" not in cleaned
-            assert "504" not in cleaned
+            for pk in ("501", "504"):
+                assert not re.search(rf"\b{pk}\b", cleaned)
 
         report = QualitySuiteReport.model_validate(report_payload)
         plan = RemediationPlan.model_validate(evaluated_payload["plan"])
@@ -528,8 +597,8 @@ def test_approved_null_fill_end_to_end_updates_only_target_pks_and_records_linea
         )
         cleaned_result = _ISO_TIMESTAMP.sub("", _HEX_IDENTIFIER.sub("", json.dumps(result_payload)))
         assert "SUBJ-0501" not in cleaned_result
-        assert "501" not in cleaned_result
-        assert "504" not in cleaned_result
+        for pk in ("501", "504"):
+            assert not re.search(rf"\b{pk}\b", cleaned_result)
         assert result_payload["dry_run"] is False
         assert result_payload["steps"][0]["rowcount"] == 2
 
@@ -689,6 +758,56 @@ def test_null_fill_zero_mutation_on_reject_timeout_green_unrelated_tampered_and_
                 report=report,
                 dsn=null_fill_dsn2,
             )
+        # Rehashed tampered fill_value passes plan integrity and hits Check Policy param check.
+        rehashed_plan_fp = plan_payload_fingerprint(
+            plan_id=plan.plan_id,
+            quality_run_id=plan.quality_run_id,
+            candidate_fingerprint=plan.candidate_fingerprint,
+            policy_fingerprint=plan.policy_fingerprint,
+            warehouse_environment_id=plan.warehouse_environment_id,
+            items=(tampered_item,),
+        )
+        rehashed_plan = tampered_plan.model_copy(update={"fingerprint": rehashed_plan_fp})
+        rehashed_eval_fp = evaluation_payload_fingerprint(
+            evaluation_id=evaluation.evaluation_id,
+            plan_id=rehashed_plan.plan_id,
+            plan_fingerprint=rehashed_plan_fp,
+            passed=evaluation.passed,
+            scores=evaluation.scores,
+            blocked_reasons=evaluation.blocked_reasons,
+        )
+        rehashed_eval = evaluation.model_copy(
+            update={"plan_fingerprint": rehashed_plan_fp, "fingerprint": rehashed_eval_fp}
+        )
+        rehashed_adm_fp = admission_payload_fingerprint(
+            admission_id=admission.admission_id,
+            quality_run_id=admission.quality_run_id,
+            plan_id=admission.plan_id,
+            plan_fingerprint=rehashed_plan_fp,
+            evaluation_id=admission.evaluation_id,
+            evaluation_fingerprint=rehashed_eval_fp,
+            decision_id=admission.decision_id,
+            decision_event_id=admission.decision_event_id,
+            policy_fingerprint=admission.policy_fingerprint,
+            warehouse_environment_id=admission.warehouse_environment_id,
+            issued_at=admission.issued_at,
+            expires_at=admission.expires_at,
+        )
+        rehashed_admission = admission.model_copy(
+            update={
+                "plan_fingerprint": rehashed_plan_fp,
+                "evaluation_fingerprint": rehashed_eval_fp,
+                "fingerprint": rehashed_adm_fp,
+            }
+        )
+        with pytest.raises(PermissionError, match="do not match Check Policy"):
+            apply_plan(
+                rehashed_plan,
+                rehashed_eval,
+                apply_admission=rehashed_admission,
+                report=report,
+                dsn=null_fill_dsn2,
+            )
         with owner.connect() as conn:
             assert _patient_snapshot(conn) == seeded_patients
 
@@ -784,13 +903,64 @@ def test_null_fill_zero_mutation_on_reject_timeout_green_unrelated_tampered_and_
                 target_sets=PostgresTargetSetResolver(engine=read_engine),
             )
             assert incomplete_plan.blocked is True
-            assert evaluate_plan(incomplete_plan).passed is False
+            incomplete_eval = evaluate_plan(incomplete_plan)
+            assert incomplete_eval.passed is False
+
+            empty_report = QualitySuiteReport(checks=[])
+            empty_proposal = Proposal(
+                summary="Empty.",
+                root_cause_hypothesis="No checks executed.",
+                candidate_actions=[],
+                confidence=1.0,
+            )
+            assert evaluate_proposal(empty_report, empty_proposal).passed is False
+            empty_plan = compile_remediation_plan(
+                empty_report,
+                empty_proposal,
+                target_sets=PostgresTargetSetResolver(engine=read_engine),
+            )
+            assert empty_plan.blocked is True
+            empty_eval = evaluate_plan(empty_plan)
+            assert empty_eval.passed is False
+
+            unrelated_eval = evaluate_plan(unrelated_plan)
+            for blk_report, blk_plan, blk_eval in (
+                (unrelated_report, unrelated_plan, unrelated_eval),
+                (incomplete_report, incomplete_plan, incomplete_eval),
+                (empty_report, empty_plan, empty_eval),
+            ):
+                with pytest.raises(skip_exc):
+                    tasks2["require_approval"](
+                        {
+                            "plan": blk_plan.model_dump(mode="json"),
+                            "evaluation": blk_eval.model_dump(mode="json"),
+                        }
+                    )
+                with pytest.raises(PermissionError):
+                    create_apply_admission(
+                        blk_plan,
+                        blk_eval,
+                        HumanDecision(decision="Approve", actor="approver-1", note="denied"),
+                        report=blk_report,
+                    )
+                with pytest.raises(PermissionError):
+                    apply_plan(
+                        blk_plan,
+                        blk_eval,
+                        apply_admission=admission,
+                        report=blk_report,
+                        dsn=null_fill_dsn2,
+                    )
         finally:
             read_engine.dispose()
+
+        with owner.connect() as conn:
+            assert _patient_snapshot(conn) == seeded_patients
 
         # Green table produces empty plan and skips approval with zero mutations.
         with owner.begin() as conn:
             conn.execute(text("UPDATE warehouse.dim_patient SET sex = 'U' WHERE sex IS NULL"))
+            green_snapshot = _patient_snapshot(conn)
         green_report_payload = tasks2["run_suite_task"]()
         green_proposal = tasks2["propose_task"](green_report_payload)
         green_candidate = tasks2["audit_candidate_task"](green_report_payload, green_proposal)
@@ -798,6 +968,8 @@ def test_null_fill_zero_mutation_on_reject_timeout_green_unrelated_tampered_and_
         assert green_evaluated["plan"]["items"] == []
         with pytest.raises(skip_exc):
             tasks2["require_approval"](green_evaluated)
+        with owner.connect() as conn:
+            assert _patient_snapshot(conn) == green_snapshot
     finally:
         owner.dispose()
 
@@ -1240,6 +1412,69 @@ def test_null_fill_pre_commit_fault_rolls_back_source_update_atomically(
                     {"qrid": report.run_id},
                 ).scalar_one()
                 == 1
+            )
+
+        # Also prove rollback AFTER dq.record_apply_result runs (all three writes roll back together).
+        monkeypatch.undo()
+        real_record = apply_executor._record_apply_result
+        recorded_before_commit = False
+
+        def _fault_after_record(connection: Any, *, params: dict[str, object]) -> None:
+            nonlocal recorded_before_commit
+            real_record(connection, params=params)
+            recorded_before_commit = bool(
+                connection.execute(
+                    text("SELECT dq.admission_consumed(:aid)"),
+                    {"aid": admission.admission_id},
+                ).scalar_one()
+            )
+            raise RuntimeError("injected pre-commit fault after record_apply_result")
+
+        monkeypatch.setattr(apply_executor, "_record_apply_result", _fault_after_record)
+        apply_engine = make_engine(null_fill_dsn)
+        try:
+            with pytest.raises(RuntimeError, match="after record_apply_result"):
+                apply_plan(
+                    plan,
+                    evaluation,
+                    apply_admission=admission,
+                    report=report,
+                    binding=WarehouseBinding(apply_engine),
+                    audit_trail=_PostgresAuditTrail(),
+                )
+        finally:
+            apply_engine.dispose()
+
+        assert recorded_before_commit is True
+        with owner.connect() as conn:
+            assert _patient_snapshot(conn) == seeded
+            assert (
+                conn.execute(
+                    text("SELECT dq.admission_consumed(:aid)"),
+                    {"aid": admission.admission_id},
+                ).scalar_one()
+                is False
+            )
+            assert conn.execute(text("SELECT count(*) FROM dq.apply_log")).scalar_one() == 0
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT count(*) FROM dq.traces "
+                        "WHERE kind = 'apply_succeeded' AND body ->> 'quality_run_id' = :qrid"
+                    ),
+                    {"qrid": report.run_id},
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                conn.execute(
+                    text(
+                        "SELECT count(*) FROM dq.traces "
+                        "WHERE kind = 'apply_failed' AND body ->> 'quality_run_id' = :qrid"
+                    ),
+                    {"qrid": report.run_id},
+                ).scalar_one()
+                == 2
             )
     finally:
         owner.dispose()

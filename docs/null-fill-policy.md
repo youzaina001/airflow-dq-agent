@@ -20,7 +20,7 @@ Every `null_fill` Check Policy enforces:
 3. Target column cannot be part of the primary key.
 4. `fill_value` cannot be `NULL`, must coerce to the declared column `dtype`, and must belong to `allowed_values` when declared.
 5. Candidate proposals can only name `action_id: "null_fill"` and cite failed-check `QualityEvidence`; the compiler derives the target column and fixed fill value from the Check Policy and binds both into the `ApprovalReview` fingerprint.
-6. Human review and Shadow Review explicitly describe `Source UPDATE` in place, the target table and column, the fixed fill value, exact target count and fingerprint, and non-reversibility (`Not reversible: modifies source rows in place with no automatic undo.`).
+6. Human approval review explicitly renders `Source UPDATE` in place, the target table and column, the fixed fill value, exact target count and `target_fingerprint`, and non-reversibility (`Not reversible: modifies source rows in place with no automatic undo.`). Shadow Review text renders the same `Source UPDATE` effect, exact target count, non-reversibility, and plan, review, and evaluation fingerprints (`target_fingerprint` is carried in the `ApprovalReview` JSON payload).
 
 ## Separate Least-Privilege Credential
 

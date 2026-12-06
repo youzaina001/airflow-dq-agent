@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 
 from airflow_dq_agent.contracts.models import Dimension
 from airflow_dq_agent.contracts.tables import (
@@ -185,7 +186,7 @@ def register_null_fill_patient_sex() -> None:
             TableContract(
                 table=NULL_FILL_PATIENT_TABLE,
                 grain="one row per patient_sk",
-                description="Synthetic subjects for opted-in governed null_fill remediation.",
+                description="Synthetic subjects for opted-in governed null_fill remediation. No real PII.",
                 primary_key=["patient_sk"],
                 columns=[
                     ColumnContract(name="patient_sk", dtype="int64", unique=True),
@@ -338,26 +339,43 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
     apply-audit functions.
     """
     engine = make_engine(admin_dsn)
-    database = (make_url(admin_dsn).database or "warehouse").replace('"', '""')
-    password = secrets.token_hex(8)
+    password = secrets.token_hex(16)
     try:
         with engine.begin() as connection:
+            current_db = str(connection.execute(text("SELECT current_database()")).scalar_one())
+            database = current_db.replace('"', '""')
+            connection.execute(
+                text("SELECT set_config('dq.null_fill_pw', :password, true)"),
+                {"password": password},
+            )
             connection.execute(
                 text(
                     f"""
                     DO $null_fill_roles$
+                    DECLARE
+                      v_pw TEXT := current_setting('dq.null_fill_pw');
                     BEGIN
+                      PERFORM set_config('dq.null_fill_pw', '', true);
                       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{NULL_FILL_ROLE}') THEN
                         CREATE ROLE {NULL_FILL_ROLE} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                      ELSE
+                        ALTER ROLE {NULL_FILL_ROLE}
+                          WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
                       END IF;
                       IF NOT EXISTS (
                         SELECT 1 FROM pg_roles WHERE rolname = '{NULL_FILL_APPLY_LOGIN}'
                       ) THEN
-                        CREATE ROLE {NULL_FILL_APPLY_LOGIN}
-                          LOGIN PASSWORD '{password}' INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                        EXECUTE format(
+                          'CREATE ROLE %I LOGIN PASSWORD %L INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE',
+                          '{NULL_FILL_APPLY_LOGIN}',
+                          v_pw
+                        );
                       ELSE
-                        ALTER ROLE {NULL_FILL_APPLY_LOGIN}
-                          WITH LOGIN PASSWORD '{password}' INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                        EXECUTE format(
+                          'ALTER ROLE %I WITH LOGIN PASSWORD %L INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE',
+                          '{NULL_FILL_APPLY_LOGIN}',
+                          v_pw
+                        );
                       END IF;
                     END
                     $null_fill_roles$;
@@ -367,6 +385,12 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
             connection.execute(
                 text(
                     f"REVOKE dq_read, dq_audit, dq_apply FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE CREATE ON SCHEMA warehouse, dq "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
                 )
             )
             connection.execute(
@@ -384,6 +408,12 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA dq "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA dq "
                     f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
                 )
             )
@@ -413,6 +443,8 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
                 )
             )
             connection.execute(text(f"GRANT {NULL_FILL_ROLE} TO {NULL_FILL_APPLY_LOGIN}"))
+    except SQLAlchemyError:
+        raise RuntimeError("Failed to provision null_fill apply login") from None
     finally:
         engine.dispose()
     return login_dsn(admin_dsn, user=NULL_FILL_APPLY_LOGIN, password=password)

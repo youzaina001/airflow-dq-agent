@@ -10,7 +10,7 @@ import sys
 import types
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -135,8 +135,8 @@ def _assert_no_patient_samples(text: str) -> None:
     assert "sample_failures" not in stripped
     for marker in ("SUBJ-0500", "SUBJ-0501", "SUBJ-0502", "SUBJ-0503", "SUBJ-0504"):
         assert marker not in stripped
-    assert "501" not in stripped
-    assert "504" not in stripped
+    for pk in ("501", "504"):
+        assert not re.search(rf"\b{pk}\b", stripped)
 
 
 # --- 1. Derivation, validation, and rendering rules ---
@@ -469,6 +469,8 @@ def test_null_fill_approval_review_and_shadow_review_are_honest_and_sample_free(
     )
     flipped_review = build_approval_review(plan, evaluation)
     assert flipped_review.items[0].reversible is True
+    assert flipped_review.items[0].reversibility == "Reversible: source updates can be undone."
+    assert "quarantine" not in flipped_review.items[0].reversibility.lower()
     assert flipped_review.fingerprint != review.fingerprint
 
 
@@ -849,3 +851,202 @@ def test_null_fill_example_dag_topology_hitl_config_and_apply_mode_off_skips(
     with pytest.raises(skip_exc):
         off_tasks["apply_after_admission_task"]({}, {}, {})
     assert off_module.settings.apply_mode == "off"
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_null_fill_rejects_non_finite_floats(bad_value: float) -> None:
+    action = get_governed_action("null_fill")
+    errors = action.validate_params(
+        "fact_orders", {"column": "total_amount", "fill_value": bad_value}
+    )
+    assert any("finite" in err for err in errors)
+    spec = CheckSpec(
+        check_id="fact_orders.total_amount.non_finite",
+        table="fact_orders",
+        column="total_amount",
+        dimension=Dimension.COMPLETENESS,
+        description="non-finite fill_value must not register",
+        policies=[CheckPolicy(action_id="null_fill", parameters={"fill_value": bad_value})],
+    )
+    with pytest.raises(ValueError, match="finite"):
+        register_check(spec)
+    assert spec.check_id not in CHECK_SPECS
+
+
+def test_null_fill_normalizes_unquoted_yaml_date_and_datetime_for_xcom_roundtrip(
+    tmp_path: Path,
+) -> None:
+    from airflow_dq_agent.planning.integrity import verify_executable_params
+
+    # Unquoted YAML date loads via yaml.safe_load as datetime.date; must normalize to ISO str.
+    yaml_path = tmp_path / "visits.yaml"
+    yaml_path.write_text(
+        """
+tables:
+  - table: fact_visits
+    grain: one row per visit_id
+    description: Visits.
+    primary_key: [visit_id]
+    columns:
+      - name: visit_id
+        dtype: int64
+        unique: true
+      - name: visit_date
+        dtype: date
+        nullable: true
+checks:
+  - check_id: fact_visits.visit_date.completeness
+    table: fact_visits
+    column: visit_date
+    dimension: completeness
+    description: visit_date must be present
+    policies:
+      - action_id: null_fill
+        parameters:
+          fill_value: 2025-01-15
+""",
+        encoding="utf-8",
+    )
+    TABLE_CONTRACTS.clear()
+    CHECK_SPECS.clear()
+    load_registry(yaml_path)
+
+    report = run_suite_on_frames(
+        {
+            "fact_visits": pl.DataFrame(
+                {
+                    "visit_id": [1, 2],
+                    "visit_date": pl.Series("visit_date", [date(2025, 1, 10), None], dtype=pl.Date),
+                }
+            )
+        }
+    )
+    proposal = run_proposal_agent(report).proposal
+
+    class _Targets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def resolve(self, **_: object) -> TargetSet:
+            return TargetSet(count=1, fingerprint="targets:visit-null")
+
+    plan = compile_remediation_plan(report, proposal, target_sets=_Targets())
+    assert plan.blocked is False
+    roundtripped = RemediationPlan.model_validate(
+        json.loads(json.dumps(plan.model_dump(mode="json")))
+    )
+    assert roundtripped.items[0].params == {"column": "visit_date", "fill_value": "2025-01-15"}  # type: ignore[union-attr]
+    verify_executable_params(roundtripped, report=report, refusing="admission")
+
+    # datetime on a date column is still rejected.
+    bad_dt_spec = CheckSpec(
+        check_id="fact_visits.visit_date.bad_dt",
+        table="fact_visits",
+        column="visit_date",
+        dimension=Dimension.COMPLETENESS,
+        description="datetime rejected on date column",
+        policies=[
+            CheckPolicy(action_id="null_fill", parameters={"fill_value": datetime(2025, 1, 15, 12)})
+        ],
+    )
+    with pytest.raises(ValueError, match="not a datetime"):
+        get_governed_action("null_fill").derive_params(bad_dt_spec)
+
+    # datetime on a datetime column normalizes to ISO string.
+    register_contract(
+        TableContract(
+            table="fact_orders",
+            grain="one row per order_id",
+            description="Orders.",
+            primary_key=["order_id"],
+            columns=[
+                ColumnContract(name="order_id", dtype="int64", unique=True),
+                ColumnContract(name="order_ts", dtype="datetime", nullable=True),
+            ],
+        )
+    )
+    dt_spec = CheckSpec(
+        check_id="fact_orders.order_ts.completeness",
+        table="fact_orders",
+        column="order_ts",
+        dimension=Dimension.COMPLETENESS,
+        description="order_ts must be present",
+        policies=[
+            CheckPolicy(
+                action_id="null_fill", parameters={"fill_value": datetime(2025, 1, 15, 9, 30)}
+            )
+        ],
+    )
+    assert get_governed_action("null_fill").derive_params(dt_spec) == {
+        "column": "order_ts",
+        "fill_value": "2025-01-15T09:30:00",
+    }
+
+
+def test_yaml_and_programmatic_null_fill_policy_snapshot_fingerprints_match() -> None:
+    from airflow_dq_agent.adoption import (
+        NULL_FILL_PATIENT_CHECK_ID,
+        register_null_fill_patient_sex,
+    )
+    from airflow_dq_agent.planning.policy_snapshot import policy_snapshot_fingerprint
+
+    TABLE_CONTRACTS.clear()
+    CHECK_SPECS.clear()
+    load_registry(EXAMPLE_YAML)
+    yaml_fp = policy_snapshot_fingerprint([get_check_spec(NULL_FILL_PATIENT_CHECK_ID)], "null_fill")
+
+    TABLE_CONTRACTS.clear()
+    CHECK_SPECS.clear()
+    register_null_fill_patient_sex()
+    py_fp = policy_snapshot_fingerprint([get_check_spec(NULL_FILL_PATIENT_CHECK_ID)], "null_fill")
+
+    assert yaml_fp == py_fp
+
+
+def test_provision_null_fill_apply_login_never_leaks_password_in_sql_or_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from sqlalchemy.exc import ProgrammingError
+
+    from airflow_dq_agent import adoption
+
+    secret_pw = "super_secret_null_fill_pw_123456"
+    seen_sql: list[str] = []
+    disposed = False
+
+    class _Scalar:
+        def scalar_one(self) -> str:
+            return "warehouse"
+
+    class _FakeConn:
+        def execute(self, statement: object, params: object = None) -> _Scalar:
+            sql = str(statement)
+            seen_sql.append(sql)
+            assert secret_pw not in sql
+            if "DO $null_fill_roles$" in sql:
+                raise ProgrammingError(sql, params or {"password": secret_pw}, Exception(secret_pw))
+            return _Scalar()
+
+    class _FakeEngine:
+        @contextmanager
+        def begin(self) -> Iterator[_FakeConn]:
+            yield _FakeConn()
+
+        def dispose(self) -> None:
+            nonlocal disposed
+            disposed = True
+
+    monkeypatch.setattr(adoption.secrets, "token_hex", lambda _n: secret_pw)
+    monkeypatch.setattr(adoption, "make_engine", lambda _dsn: _FakeEngine())
+
+    with pytest.raises(RuntimeError, match="Failed to provision null_fill apply login") as exc_info:
+        adoption.provision_null_fill_apply_login(
+            "postgresql+psycopg://dq:admin@localhost/warehouse"
+        )
+
+    assert secret_pw not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+    assert disposed is True
+    assert any("set_config('dq.null_fill_pw'" in sql for sql in seen_sql)

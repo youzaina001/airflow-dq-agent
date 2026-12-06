@@ -53,8 +53,6 @@ module.unstage_adopter_dag(
     existed=os.environ["EXISTED"] == "1",
 )
 PY
-  else
-    rm -f "$DAG_FILE"
   fi
   rm -f "$MARKER_HOST"
   exit "$rc"
@@ -316,7 +314,7 @@ for required in (
     assert required in body, f"HITL body missing {required!r}:\n{body}"
 assert "quarantine" not in body.lower(), f"HITL body unexpectedly mentions quarantine:\n{body}"
 cleaned = re.sub(r"\b[0-9a-fA-F]{32,}\b", "", body)
-for forbidden in ("SUBJ-0500", "SUBJ-0501", "SUBJ-0504", "sample_failures"):
+for forbidden in ("SUBJ-0500", "SUBJ-0501", "SUBJ-0502", "SUBJ-0503", "SUBJ-0504", "sample_failures"):
     assert forbidden not in cleaned, f"HITL body leaked {forbidden!r}:\n{body}"
 for pk in ("501", "504"):
     assert not re.search(rf"\b{pk}\b", cleaned), f"HITL body leaked PK {pk!r}:\n{body}"
@@ -533,17 +531,39 @@ fi
 
 # Verify exact source mutation: only 501 and 504 changed from NULL to 'U'; all other data untouched.
 test "$(psql_wh "SELECT count(*) FROM warehouse.dim_patient")" -eq 5
-test "$(psql_wh "SELECT sex = 'M' AND subject_id = 'SUBJ-0500' AND site_sk = 1 AND birth_year = 1982 FROM warehouse.dim_patient WHERE patient_sk = 500")" = "t"
-test "$(psql_wh "SELECT sex = 'U' AND subject_id = 'SUBJ-0501' AND site_sk = 1 AND birth_year = 1985 FROM warehouse.dim_patient WHERE patient_sk = 501")" = "t"
-test "$(psql_wh "SELECT sex = 'F' AND subject_id = 'SUBJ-0502' AND site_sk = 2 AND birth_year = 1979 FROM warehouse.dim_patient WHERE patient_sk = 502")" = "t"
-test "$(psql_wh "SELECT sex = 'U' AND subject_id = 'SUBJ-0503' AND site_sk = 2 AND birth_year = 1991 FROM warehouse.dim_patient WHERE patient_sk = 503")" = "t"
-test "$(psql_wh "SELECT sex = 'U' AND subject_id = 'SUBJ-0504' AND site_sk = 1 AND birth_year = 1988 FROM warehouse.dim_patient WHERE patient_sk = 504")" = "t"
+test "$(psql_wh "SELECT sex = 'M' AND subject_id = 'SUBJ-0500' AND site_sk = 1 AND birth_year = 1982 AND enrolled_on = DATE '2025-01-10' FROM warehouse.dim_patient WHERE patient_sk = 500")" = "t"
+test "$(psql_wh "SELECT sex = 'U' AND subject_id = 'SUBJ-0501' AND site_sk = 1 AND birth_year = 1985 AND enrolled_on = DATE '2025-01-11' FROM warehouse.dim_patient WHERE patient_sk = 501")" = "t"
+test "$(psql_wh "SELECT sex = 'F' AND subject_id = 'SUBJ-0502' AND site_sk = 2 AND birth_year = 1979 AND enrolled_on = DATE '2025-01-12' FROM warehouse.dim_patient WHERE patient_sk = 502")" = "t"
+test "$(psql_wh "SELECT sex = 'U' AND subject_id = 'SUBJ-0503' AND site_sk = 2 AND birth_year = 1991 AND enrolled_on = DATE '2025-01-13' FROM warehouse.dim_patient WHERE patient_sk = 503")" = "t"
+test "$(psql_wh "SELECT sex = 'U' AND subject_id = 'SUBJ-0504' AND site_sk = 1 AND birth_year = 1988 AND enrolled_on = DATE '2025-01-14' FROM warehouse.dim_patient WHERE patient_sk = 504")" = "t"
 test "$(psql_wh "SELECT count(*) FROM warehouse.dim_site")" -eq 2
+test "$(psql_wh "SELECT site_id = 'SITE-001' AND country = 'US' AND region = 'Northeast' FROM warehouse.dim_site WHERE site_sk = 1")" = "t"
+test "$(psql_wh "SELECT site_id = 'SITE-002' AND country = 'DE' AND region = 'Bavaria' FROM warehouse.dim_site WHERE site_sk = 2")" = "t"
 test "$(psql_wh "SELECT count(*) FROM dq.quarantine_rows")" -eq 0
 
 test "$(psql_wh "SELECT count(*) FROM dq.traces WHERE kind = 'human_approved' AND body ->> 'quality_run_id' = '$approve_qid'")" -eq 1
+test "$(psql_wh "SELECT body ->> 'decision_actor' FROM dq.traces WHERE kind = 'human_approved' AND body ->> 'quality_run_id' = '$approve_qid' ORDER BY seq DESC LIMIT 1")" = "1"
 test "$(psql_wh "SELECT count(*) FROM dq.traces WHERE kind = 'apply_succeeded' AND body ->> 'quality_run_id' = '$approve_qid'")" -eq 1
 test "$(psql_wh "SELECT count(*) FROM dq.traces WHERE kind = 'apply_failed' AND body ->> 'quality_run_id' = '$approve_qid'")" -eq 0
+test "$(psql_wh "
+SELECT NOT EXISTS (
+  SELECT 1 FROM dq.traces child
+  WHERE child.body ->> 'quality_run_id' = '$approve_qid'
+    AND child.kind <> 'quality_report'
+    AND NOT EXISTS (
+      SELECT 1 FROM dq.traces parent
+      WHERE parent.trace_id = child.body -> 'predecessor_ids' ->> 0
+        AND parent.body ->> 'quality_run_id' = '$approve_qid'
+        AND parent.kind = CASE child.kind
+          WHEN 'candidate_proposal' THEN 'quality_report'
+          WHEN 'plan_compiled' THEN 'candidate_proposal'
+          WHEN 'evaluation' THEN 'plan_compiled'
+          WHEN 'approval_review' THEN 'evaluation'
+          WHEN 'human_approved' THEN 'approval_review'
+          WHEN 'apply_succeeded' THEN 'human_approved'
+        END
+    )
+)")" = "t"
 
 admission_id="$(xcom_field "$approve_run" "$ADMIT_TASK" admission_id)"
 apply_admission_id="$(xcom_field "$approve_run" "$APPLY_TASK" admission_id)"
@@ -591,6 +611,10 @@ for forbidden in ("sample_failures", "SUBJ-0500", "SUBJ-0501", "SUBJ-0502", "SUB
     assert forbidden not in cleaned, f"XCom for {task_id} leaked {forbidden!r}"
 for pk in ("501", "504"):
     assert not re.search(rf"\b{pk}\b", cleaned), f"XCom for {task_id} leaked PK {pk!r}"
+if task_id == "propose_task":
+    assert "Model-authored narrative is not retained in durable task data." in raw, (
+        "propose_task XCom missing canned narrative sentinel"
+    )
 PY
 done
 

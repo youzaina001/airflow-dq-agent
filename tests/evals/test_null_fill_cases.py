@@ -182,6 +182,15 @@ def test_null_fill_eval_fails_on_incomplete_suite(opted_in_null_fill_catalog: No
 
 
 @pytest.mark.eval
+def test_null_fill_eval_fails_on_empty_suite(opted_in_null_fill_catalog: None) -> None:
+    report = QualitySuiteReport(checks=[])
+    proposal = run_proposal_agent(report).proposal
+    evaluation = evaluate_proposal(report, proposal)
+    assert evaluation.passed is False
+    assert evaluation.get("suite_completeness").passed is False  # type: ignore[union-attr]
+
+
+@pytest.mark.eval
 def test_null_fill_eval_rejects_extra_candidate_fields_without_echoing_input(
     opted_in_null_fill_catalog: None,
 ) -> None:
