@@ -7,6 +7,7 @@ group. The Remediation Target Set keeps MIN(pk) out and contains only the extras
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 
@@ -43,6 +44,8 @@ from airflow_dq_agent.quality.suite import load_frames
 from airflow_dq_agent.shadow import render_shadow_review
 from airflow_dq_agent.traces.lineage import plan_event
 from airflow_dq_agent.warehouse.db import make_engine
+
+_HEX_IDENTIFIER = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
 # Known seeded primary keys. These literals are the warehouse defects, not a
 # recomputation of the Polars or SQL predicates.
@@ -176,6 +179,15 @@ def parity_warehouse_dsn() -> Iterator[str]:
         container.stop()
 
 
+@pytest.fixture
+def parity_engine(parity_warehouse_dsn: str) -> Iterator[Engine]:
+    engine = make_engine(parity_warehouse_dsn)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
 def _primary_keys(rows: list[dict[str, object]], column: str) -> set[int]:
     return {int(row[column]) for row in rows}
 
@@ -242,10 +254,11 @@ def _execute_quarantine_sql_rolled_back(
 @pytest.mark.integration
 def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
     parity_warehouse_dsn: str,
+    parity_engine: Engine,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
     report = run_quality_suite(parity_warehouse_dsn)
-    engine = make_engine(parity_warehouse_dsn)
+    engine = parity_engine
     frames = load_frames(engine)
     resolver = PostgresTargetSetResolver(engine=engine)
 
@@ -429,9 +442,9 @@ def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
             transaction.rollback()
 
     # Passing checks (4 row checks + 7 schema_drift checks) agree on zero defects everywhere.
-    assert set(_ROW_PARITY_IDS := {row[0] for row in _ROW_PARITY}) | {
-        "dim_customer.schema_drift"
-    } | set(_PASSING_ROW_CHECKS) | set(_PASSING_DRIFT_CHECKS) == set(CHECK_SPECS)
+    assert {row[0] for row in _ROW_PARITY} | {"dim_customer.schema_drift"} | set(
+        _PASSING_ROW_CHECKS
+    ) | set(_PASSING_DRIFT_CHECKS) == set(CHECK_SPECS)
 
     for check_id in _PASSING_ROW_CHECKS:
         spec = get_check_spec(check_id)
@@ -528,9 +541,10 @@ def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
 @pytest.mark.integration
 def test_uniqueness_three_row_group_nullable_key_and_review_membership_on_postgres(
     parity_warehouse_dsn: str,
+    parity_engine: Engine,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
-    engine = make_engine(parity_warehouse_dsn)
+    engine = parity_engine
     resolver = PostgresTargetSetResolver(engine=engine)
     dup_ts = datetime(2025, 6, 3, 12, tzinfo=UTC)
 
@@ -690,9 +704,10 @@ def test_uniqueness_three_row_group_nullable_key_and_review_membership_on_postgr
 @pytest.mark.integration
 def test_date_window_boundary_and_null_parity_on_postgres(
     parity_warehouse_dsn: str,
+    parity_engine: Engine,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
-    engine = make_engine(parity_warehouse_dsn)
+    engine = parity_engine
     resolver = PostgresTargetSetResolver(engine=engine)
 
     with engine.begin() as conn:
@@ -757,9 +772,10 @@ def test_date_window_boundary_and_null_parity_on_postgres(
 @pytest.mark.integration
 def test_schema_drift_missing_column_parity_on_postgres(
     parity_warehouse_dsn: str,
+    parity_engine: Engine,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
-    engine = make_engine(parity_warehouse_dsn)
+    engine = parity_engine
     resolver = PostgresTargetSetResolver(engine=engine)
 
     with engine.begin() as conn:
@@ -805,9 +821,10 @@ def test_schema_drift_missing_column_parity_on_postgres(
 @pytest.mark.integration
 def test_compile_time_transient_pk_overlap_blocks_without_leaking_keys_on_postgres(
     parity_warehouse_dsn: str,
+    parity_engine: Engine,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
-    engine = make_engine(parity_warehouse_dsn)
+    engine = parity_engine
     resolver = PostgresTargetSetResolver(engine=engine)
 
     with engine.begin() as conn:
@@ -875,7 +892,7 @@ def test_compile_time_transient_pk_overlap_blocks_without_leaking_keys_on_postgr
             review_body,
             audit.model_dump_json(),
         ):
-            assert "9999" not in serialized
+            assert "9999" not in _HEX_IDENTIFIER.sub("", serialized)
 
         with pytest.raises(PermissionError, match="blocked"):
             create_apply_admission(

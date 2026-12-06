@@ -11,6 +11,7 @@ from airflow_dq_agent.action_definitions import get_governed_action
 from airflow_dq_agent.config import Settings
 from airflow_dq_agent.contracts.models import ApprovalReview, NonExecutablePlanItem, RemediationPlan
 from airflow_dq_agent.contracts.tables import get_table_contract
+from airflow_dq_agent.planning.review import target_membership_label
 from airflow_dq_agent.quality.registry import get_check_spec
 
 EMPTY_SUITE = (
@@ -53,8 +54,7 @@ def render_shadow_review(prepared: Mapping[str, Any]) -> str:
             lines.append(f"Exact target count: {item.target_count}")
             if item.target_membership == "duplicate_extras_keep_min_pk":
                 lines.append(
-                    "Target membership: duplicate extras only (keeps MIN(pk); "
-                    "suite violation membership includes every row in each duplicate group)"
+                    f"Target membership: {target_membership_label(item.target_membership)}"
                 )
             lines.append(f"Risk: {action.metadata.destructive_rank.value}")
             lines.append(

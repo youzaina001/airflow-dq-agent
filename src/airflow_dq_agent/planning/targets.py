@@ -126,6 +126,24 @@ class PostgresTargetSetResolver:
         )
 
     @staticmethod
+    def _fetch_target_rows(
+        connection: Connection,
+        target_sql: str | None,
+        params: dict[str, Any],
+        table: str,
+        *,
+        max_rows: int,
+    ) -> list[tuple[Any, ...]]:
+        if target_sql is None:
+            return []
+        rows = [tuple(row) for row in connection.execute(text(target_sql), params)]
+        if len(rows) > max_rows:
+            raise TargetSetLimitExceededError(
+                f"target set for {table} exceeded safety cap of {max_rows} rows"
+            )
+        return rows
+
+    @staticmethod
     def _select_with_keys(
         connection: Connection,
         target_sql: str | None,
@@ -134,13 +152,9 @@ class PostgresTargetSetResolver:
         *,
         max_rows: int,
     ) -> tuple[TargetSet, frozenset[tuple[Any, ...]]]:
-        if target_sql is None:
-            return TargetSet(count=0, fingerprint=_fingerprint_target_rows(table, [])), frozenset()
-        rows = [tuple(row) for row in connection.execute(text(target_sql), params)]
-        if len(rows) > max_rows:
-            raise TargetSetLimitExceededError(
-                f"target set for {table} exceeded safety cap of {max_rows} rows"
-            )
+        rows = PostgresTargetSetResolver._fetch_target_rows(
+            connection, target_sql, params, table, max_rows=max_rows
+        )
         return (
             TargetSet(count=len(rows), fingerprint=_fingerprint_target_rows(table, rows)),
             frozenset(rows),
@@ -155,7 +169,7 @@ class PostgresTargetSetResolver:
         *,
         max_rows: int,
     ) -> TargetSet:
-        target_set, _ = PostgresTargetSetResolver._select_with_keys(
+        rows = PostgresTargetSetResolver._fetch_target_rows(
             connection, target_sql, params, table, max_rows=max_rows
         )
-        return target_set
+        return TargetSet(count=len(rows), fingerprint=_fingerprint_target_rows(table, rows))

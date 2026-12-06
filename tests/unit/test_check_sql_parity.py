@@ -415,6 +415,38 @@ def test_uniqueness_three_row_group_and_nullable_business_key_parity() -> None:
     assert _failed_primary_keys("dim_patient.subject_id.uniqueness", frames) == {2, 3}
 
 
+def test_uniqueness_composite_partially_null_business_key_parity() -> None:
+    frames = _contracted_frames()
+    frames["fact_orders"] = pl.concat(
+        [
+            frames["fact_orders"],
+            pl.DataFrame(
+                {
+                    "order_id": [40, 41, 42, 43, 44],
+                    "customer_sk": pl.Series("customer_sk", [1, 1, 2, None, None], dtype=pl.Int64),
+                    "order_ts": pl.Series(
+                        "order_ts", [None, None, None, None, None], dtype=pl.Datetime
+                    ),
+                    "status": ["paid"] * 5,
+                    "total_amount": [1.0] * 5,
+                    "currency": ["USD"] * 5,
+                }
+            ),
+        ]
+    )
+    failed = _failed_primary_keys("fact_orders.order_nk.uniqueness", frames)
+    assert failed == {40, 41, 43, 44}
+    assert 1 not in failed
+    assert 42 not in failed
+
+
+def test_governed_action_rejects_mutates_source_without_mutates() -> None:
+    alert = get_governed_action("no_op_alert")
+    assert alert.mutates is False
+    with pytest.raises(ValueError, match=r"mutates_source requires metadata\.mutates=True"):
+        replace(alert, mutates_source=True)
+
+
 def test_uniqueness_review_and_shadow_distinguish_target_membership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

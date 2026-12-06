@@ -26,6 +26,11 @@ _TARGET_MEMBERSHIP_LABELS: dict[TargetMembership, str] = {
 }
 
 
+def target_membership_label(membership: TargetMembership) -> str:
+    """Return the canonical human-readable description for a target membership rule."""
+    return _TARGET_MEMBERSHIP_LABELS[membership]
+
+
 def _ttl_hours(ttl: timedelta) -> float:
     hours = ttl / timedelta(hours=1)
     if hours <= 0:
@@ -125,7 +130,7 @@ def render_approval_review_body(review: ApprovalReview) -> str:
             "  Remediation Target Set "
             f"count={item.target_count} fingerprint={item.target_fingerprint}"
         )
-        lines.append(f"  Target membership: {_TARGET_MEMBERSHIP_LABELS[item.target_membership]}")
+        lines.append(f"  Target membership: {target_membership_label(item.target_membership)}")
     lines.extend(
         [
             "",

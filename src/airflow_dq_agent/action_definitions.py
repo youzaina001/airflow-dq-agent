@@ -66,6 +66,10 @@ class GovernedAction:
     target_membership: TargetMembership = "all_failed_rows"
     mutates_source: bool = False
 
+    def __post_init__(self) -> None:
+        if self.mutates_source and not self.mutates:
+            raise ValueError("GovernedAction.mutates_source requires metadata.mutates=True")
+
     @property
     def action_id(self) -> str:
         return self.metadata.action_id

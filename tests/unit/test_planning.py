@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from airflow_dq_agent.action_definitions import get_governed_action
@@ -23,6 +25,8 @@ from airflow_dq_agent.planning import compile_remediation_plan
 from airflow_dq_agent.planning.admission import create_apply_admission
 from airflow_dq_agent.planning.integrity import plan_payload_fingerprint, verify_executable_params
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy, CheckSpec, get_check_spec
+
+_HEX_IDENTIFIER = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
 
 class _TargetSets:
@@ -686,7 +690,7 @@ def test_compiler_refuses_overlapping_target_primary_keys_without_leaking_keys()
         "overlapping remediation target sets share primary keys",
         "overlapping remediation target sets share primary keys",
     ]
-    dumped = plan.model_dump_json()
+    dumped = _HEX_IDENTIFIER.sub("", plan.model_dump_json())
     assert "9999" not in dumped
     assert "9001" not in dumped
     assert "9101" not in dumped
