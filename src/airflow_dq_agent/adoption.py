@@ -46,10 +46,11 @@ _USER_SCHEMA_FILTER = (
     "n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'"
 )
 # Everything that would let the null_fill login change data beyond UPDATE (sex) on
-# warehouse.dim_patient: role attributes, any inherited role, owned databases, schemas or
-# relations, CREATE on the database or a schema, SECURITY DEFINER functions other than the
-# three apply-audit ones, and table, sequence, or column write privileges, including
-# those granted to PUBLIC.
+# warehouse.dim_patient: role attributes of the login or its role, any other role it
+# belongs to, ADMIN or SET on its role membership, owned databases, schemas or relations,
+# CREATE on any database or schema, SECURITY DEFINER functions other than the three
+# apply-audit ones, table, sequence, or column write privileges, grant options, and
+# default privileges that would grant writes on future objects, including PUBLIC grants.
 _NULL_FILL_ALLOWED_DEFINER_FUNCTIONS = (
     "dq.admission_consumed(text)",
     "dq.committed_apply_result(text)",
@@ -57,14 +58,23 @@ _NULL_FILL_ALLOWED_DEFINER_FUNCTIONS = (
     "text, integer)",
 )
 _NULL_FILL_PRIVILEGE_VIOLATIONS_SQL = f"""
-SELECT 'role attribute ' || flag.attr AS violation
+SELECT 'role attribute ' || flag.attr || ' on ' || r.rolname AS violation
 FROM pg_roles AS r
 CROSS JOIN LATERAL (
   VALUES ('SUPERUSER', r.rolsuper), ('CREATEDB', r.rolcreatedb),
          ('CREATEROLE', r.rolcreaterole), ('REPLICATION', r.rolreplication),
          ('BYPASSRLS', r.rolbypassrls)
 ) AS flag(attr, enabled)
-WHERE r.rolname = CAST(:login AS name) AND flag.enabled
+WHERE r.rolname IN (CAST(:login AS name), CAST(:role AS name)) AND flag.enabled
+UNION ALL
+SELECT DISTINCT 'membership option ' || flag.option || ' on ' || granted.rolname
+FROM pg_auth_members AS am
+JOIN pg_roles AS granted ON granted.oid = am.roleid
+JOIN pg_roles AS member ON member.oid = am.member
+CROSS JOIN LATERAL (
+  VALUES ('ADMIN', am.admin_option), ('SET', am.set_option)
+) AS flag(option, enabled)
+WHERE member.rolname = CAST(:login AS name) AND flag.enabled
 UNION ALL
 SELECT 'member of ' || other.rolname
 FROM pg_roles AS other
@@ -73,8 +83,7 @@ WHERE other.rolname NOT IN (CAST(:login AS name), CAST(:role AS name))
 UNION ALL
 SELECT 'owns database ' || d.datname
 FROM pg_database AS d
-WHERE d.datname = current_database()
-  AND pg_has_role(CAST(:login AS name), d.datdba, 'MEMBER')
+WHERE pg_has_role(CAST(:login AS name), d.datdba, 'MEMBER')
 UNION ALL
 SELECT 'create on database ' || current_database()
 WHERE has_database_privilege(CAST(:login AS name), current_database(), 'CREATE')
@@ -110,7 +119,9 @@ SELECT 'table write on ' || n.nspname || '.' || c.relname
 FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
 WHERE {_USER_SCHEMA_FILTER}
   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-  AND has_table_privilege(CAST(:login AS name), c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+  AND has_table_privilege(
+    CAST(:login AS name), c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER'
+  )
 UNION ALL
 SELECT 'sequence write on ' || n.nspname || '.' || c.relname
 FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
@@ -118,7 +129,9 @@ WHERE {_USER_SCHEMA_FILTER}
   AND c.relkind = 'S'
   -- CASE keeps the planner from calling has_sequence_privilege on non-sequences.
   AND CASE
-    WHEN c.relkind = 'S' THEN has_sequence_privilege(CAST(:login AS name), c.oid, 'UPDATE')
+    -- USAGE alone allows nextval(), which advances the sequence.
+    WHEN c.relkind = 'S'
+      THEN has_sequence_privilege(CAST(:login AS name), c.oid, 'USAGE, UPDATE')
     ELSE false
   END
 UNION ALL
@@ -138,6 +151,32 @@ WHERE {_USER_SCHEMA_FILTER}
       AND NOT (n.nspname = 'warehouse' AND c.relname = 'dim_patient' AND a.attname = 'sex')
     )
   )
+UNION ALL
+SELECT DISTINCT 'grant option on ' || n.nspname || '.' || c.relname
+FROM pg_attribute AS a
+JOIN pg_class AS c ON c.oid = a.attrelid
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE {_USER_SCHEMA_FILTER}
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+  AND has_column_privilege(
+    CAST(:login AS name), c.oid, a.attnum,
+    'SELECT WITH GRANT OPTION, INSERT WITH GRANT OPTION, UPDATE WITH GRANT OPTION, '
+    'REFERENCES WITH GRANT OPTION'
+  )
+UNION ALL
+SELECT DISTINCT 'default privilege ' || acl.privilege_type || ' for '
+  || CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END
+FROM pg_default_acl AS d
+CROSS JOIN LATERAL aclexplode(d.defaclacl) AS acl
+WHERE (
+    (d.defaclobjtype = 'r'
+      AND acl.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER'))
+    OR (d.defaclobjtype = 'S' AND acl.privilege_type IN ('USAGE', 'UPDATE'))
+    OR (d.defaclobjtype = 'n' AND acl.privilege_type = 'CREATE')
+  )
+  AND (acl.grantee = 0 OR pg_has_role(CAST(:login AS name), acl.grantee, 'MEMBER'))
 ORDER BY 1
 """
 
@@ -467,13 +506,16 @@ def seed_null_fill_patient_sex(dsn: str) -> None:
 def provision_null_fill_apply_login(admin_dsn: str) -> str:
     """Create a separate least-privilege login for opted-in dim_patient.sex null_fill.
 
-    Default dq_apply remains quarantine-only. This login is non-superuser, belongs to no
-    role but dq_null_fill_apply (any other membership is revoked), and receives only
-    column-level SELECT (patient_sk, sex) and UPDATE (sex) on warehouse.dim_patient plus
-    EXECUTE on the SECURITY DEFINER apply-audit functions. CREATE on the database and on
-    the warehouse and dq schemas is revoked. If any other write path remains, for example
-    a grant to PUBLIC, an owned schema, or another SECURITY DEFINER function, it raises
-    NullFillCredentialError and rolls back, so the previous password stays valid.
+    Default dq_apply remains quarantine-only. The login and its role are reset to hold no
+    role attributes (SUPERUSER, CREATEDB, CREATEROLE, REPLICATION, BYPASSRLS). The login
+    belongs to no role but dq_null_fill_apply, regranted without ADMIN or SET, and
+    receives only column-level SELECT (patient_sk, sex) and UPDATE (sex) on
+    warehouse.dim_patient plus EXECUTE on the SECURITY DEFINER apply-audit functions.
+    CREATE on the database and on the warehouse and dq schemas, and every table and
+    sequence privilege in those schemas, is revoked. If any other write path remains, for
+    example a grant to PUBLIC, an owned schema or database, a default privilege, or another
+    SECURITY DEFINER function, it raises NullFillCredentialError and rolls back, so the
+    previous password stays valid.
     """
     engine = make_engine(admin_dsn)
     password = secrets.token_hex(16)
@@ -494,22 +536,25 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
                     BEGIN
                       PERFORM set_config('dq.null_fill_pw', '', true);
                       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{NULL_FILL_ROLE}') THEN
-                        CREATE ROLE {NULL_FILL_ROLE} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                        CREATE ROLE {NULL_FILL_ROLE}
+                          NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
                       ELSE
-                        ALTER ROLE {NULL_FILL_ROLE}
-                          WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+                        ALTER ROLE {NULL_FILL_ROLE} WITH
+                          NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
                       END IF;
                       IF NOT EXISTS (
                         SELECT 1 FROM pg_roles WHERE rolname = '{NULL_FILL_APPLY_LOGIN}'
                       ) THEN
                         EXECUTE format(
-                          'CREATE ROLE %I LOGIN PASSWORD %L INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE',
+                          'CREATE ROLE %I LOGIN PASSWORD %L INHERIT NOSUPERUSER NOCREATEDB '
+                          'NOCREATEROLE NOREPLICATION NOBYPASSRLS',
                           '{NULL_FILL_APPLY_LOGIN}',
                           v_pw
                         );
                       ELSE
                         EXECUTE format(
-                          'ALTER ROLE %I WITH LOGIN PASSWORD %L INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE',
+                          'ALTER ROLE %I WITH LOGIN PASSWORD %L INHERIT NOSUPERUSER NOCREATEDB '
+                          'NOCREATEROLE NOREPLICATION NOBYPASSRLS',
                           '{NULL_FILL_APPLY_LOGIN}',
                           v_pw
                         );
@@ -535,10 +580,6 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
                         JOIN pg_roles AS member ON member.oid = am.member
                         LEFT JOIN pg_roles AS grantor ON grantor.oid = am.grantor
                         WHERE member.rolname IN ('{NULL_FILL_ROLE}', '{NULL_FILL_APPLY_LOGIN}')
-                          AND NOT (
-                            granted.rolname = '{NULL_FILL_ROLE}'
-                            AND member.rolname = '{NULL_FILL_APPLY_LOGIN}'
-                          )
                       LOOP
                         IF m.grantor_role IS NULL THEN
                           EXECUTE format(
@@ -567,6 +608,12 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
             connection.execute(
                 text(
                     f"REVOKE ALL ON ALL TABLES IN SCHEMA warehouse "
+                    f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
+                )
+            )
+            connection.execute(
+                text(
+                    f"REVOKE ALL ON ALL SEQUENCES IN SCHEMA warehouse "
                     f"FROM {NULL_FILL_ROLE}, {NULL_FILL_APPLY_LOGIN}"
                 )
             )
@@ -619,7 +666,14 @@ def provision_null_fill_apply_login(admin_dsn: str) -> str:
                     f"GRANT EXECUTE ON FUNCTION dq.committed_apply_result(TEXT) TO {NULL_FILL_ROLE}"
                 )
             )
-            connection.execute(text(f"GRANT {NULL_FILL_ROLE} TO {NULL_FILL_APPLY_LOGIN}"))
+            # Every membership was revoked above. Regrant the one allowed membership so it
+            # cannot pass the role on (ADMIN) or switch into it (SET ROLE).
+            connection.execute(
+                text(
+                    f"GRANT {NULL_FILL_ROLE} TO {NULL_FILL_APPLY_LOGIN} "
+                    "WITH ADMIN FALSE, INHERIT TRUE, SET FALSE"
+                )
+            )
             # Grants this function does not own (PUBLIC, other schemas) cannot be revoked
             # safely here; refuse and roll back instead of returning a wider credential.
             _refuse_wider_null_fill_privileges(connection)

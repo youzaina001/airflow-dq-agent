@@ -1706,7 +1706,8 @@ def test_null_fill_login_identity_and_inherited_privileges_fail_closed(
         assert "postgresql" not in str(refused.value)
         with pytest.raises(NullFillCredentialError, match=r"warehouse\.dim_site"):
             verify_null_fill_apply_identity(rotated)
-        with rotated.connect() as conn:
+        # A fresh engine re-authenticates, so the previous password must still be valid.
+        with _engine(rotated_dsn).connect() as conn:
             assert conn.execute(text("SELECT current_user")).scalar_one() == NULL_FILL_APPLY_LOGIN
     finally:
         with owner.begin() as conn:
@@ -1749,8 +1750,38 @@ def test_null_fill_login_identity_and_inherited_privileges_fail_closed(
             'REVOKE CREATE ON DATABASE "{database}" FROM PUBLIC',
             "create on database",
         ),
+        (
+            "CREATE SEQUENCE warehouse.stray_seq; "
+            "GRANT USAGE ON SEQUENCE warehouse.stray_seq TO PUBLIC",
+            "DROP SEQUENCE IF EXISTS warehouse.stray_seq",
+            "sequence write on warehouse.stray_seq",
+        ),
+        (
+            "GRANT TRIGGER ON warehouse.dim_site TO PUBLIC",
+            "REVOKE TRIGGER ON warehouse.dim_site FROM PUBLIC",
+            "table write on warehouse.dim_site",
+        ),
+        (
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA warehouse GRANT INSERT ON TABLES TO PUBLIC",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA warehouse REVOKE INSERT ON TABLES FROM PUBLIC",
+            "default privilege INSERT for PUBLIC",
+        ),
+        (
+            "ALTER DATABASE postgres OWNER TO dq_null_fill_apply",
+            "ALTER DATABASE postgres OWNER TO CURRENT_USER",
+            "owns database postgres",
+        ),
     ],
-    ids=["schema-create-public", "schema-owner", "security-definer", "database-create-public"],
+    ids=[
+        "schema-create-public",
+        "schema-owner",
+        "security-definer",
+        "database-create-public",
+        "sequence-usage-public",
+        "table-trigger-public",
+        "default-privilege-public",
+        "other-database-owner",
+    ],
 )
 def test_null_fill_privilege_check_covers_schemas_databases_and_definer_functions(
     required_warehouse_dsn: str,
@@ -1774,7 +1805,8 @@ def test_null_fill_privilege_check_covers_schemas_databases_and_definer_function
     try:
         verify_null_fill_apply_identity(apply_engine)
         with owner.begin() as conn:
-            conn.execute(text(grant.format(database=database)))
+            for statement in grant.format(database=database).split("; "):
+                conn.execute(text(statement))
         with pytest.raises(NullFillCredentialError, match=re.escape(violation)):
             verify_null_fill_apply_identity(apply_engine)
         with pytest.raises(NullFillCredentialError, match=re.escape(violation)):
@@ -1783,6 +1815,90 @@ def test_null_fill_privilege_check_covers_schemas_databases_and_definer_function
         with owner.begin() as conn:
             conn.execute(text(revoke.format(database=database)))
         apply_engine.dispose()
+        owner.dispose()
+
+
+@pytest.mark.parametrize(
+    ("grant", "cleanup", "violation"),
+    [
+        (
+            "ALTER ROLE dq_null_fill_apply SUPERUSER",
+            "ALTER ROLE dq_null_fill_apply NOSUPERUSER",
+            "role attribute SUPERUSER on dq_null_fill_apply",
+        ),
+        (
+            "ALTER ROLE dq_null_fill_apply BYPASSRLS",
+            "ALTER ROLE dq_null_fill_apply NOBYPASSRLS",
+            "role attribute BYPASSRLS on dq_null_fill_apply",
+        ),
+        (
+            "ALTER ROLE dq_null_fill_apply_login REPLICATION",
+            "ALTER ROLE dq_null_fill_apply_login NOREPLICATION",
+            "role attribute REPLICATION on dq_null_fill_apply_login",
+        ),
+        (
+            "GRANT dq_null_fill_apply TO dq_null_fill_apply_login WITH ADMIN OPTION",
+            "SELECT 1",
+            "membership option ADMIN on dq_null_fill_apply",
+        ),
+        (
+            "GRANT dq_null_fill_apply TO dq_null_fill_apply_login WITH SET TRUE",
+            "SELECT 1",
+            "membership option SET on dq_null_fill_apply",
+        ),
+        (
+            "CREATE SEQUENCE warehouse.stray_seq; "
+            "GRANT USAGE ON SEQUENCE warehouse.stray_seq TO dq_null_fill_apply",
+            "DROP SEQUENCE IF EXISTS warehouse.stray_seq",
+            "sequence write on warehouse.stray_seq",
+        ),
+        (
+            "GRANT UPDATE (sex) ON warehouse.dim_patient TO dq_null_fill_apply WITH GRANT OPTION",
+            "SELECT 1",
+            "grant option on warehouse.dim_patient",
+        ),
+    ],
+    ids=[
+        "role-superuser",
+        "role-bypassrls",
+        "login-replication",
+        "membership-admin",
+        "membership-set",
+        "warehouse-sequence-usage",
+        "column-grant-option",
+    ],
+)
+def test_null_fill_provisioning_reconciles_role_powers_it_owns(
+    required_warehouse_dsn: str,
+    isolated_null_fill_catalog: None,
+    grant: str,
+    cleanup: str,
+    violation: str,
+) -> None:
+    """Review of 1fc5908: powers on the null_fill roles are refused at apply, reset on rotation."""
+    from airflow_dq_agent.adoption import (
+        NullFillCredentialError,
+        provision_null_fill_apply_login,
+        verify_null_fill_apply_identity,
+    )
+
+    _restricted, null_fill_dsn = _provision_null_fill_env(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
+    engines = [make_engine(null_fill_dsn)]
+    try:
+        verify_null_fill_apply_identity(engines[0])
+        with owner.begin() as conn:
+            for statement in grant.split("; "):
+                conn.execute(text(statement))
+        with pytest.raises(NullFillCredentialError, match=re.escape(violation)):
+            verify_null_fill_apply_identity(engines[0])
+        engines.append(make_engine(provision_null_fill_apply_login(required_warehouse_dsn)))
+        verify_null_fill_apply_identity(engines[-1])
+    finally:
+        with owner.begin() as conn:
+            conn.execute(text(cleanup))
+        for engine in engines:
+            engine.dispose()
         owner.dispose()
 
 

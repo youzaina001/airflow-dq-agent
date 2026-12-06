@@ -16,18 +16,26 @@ if [[ ! "$PROJECT" =~ ^dq-null-fill-proof-[a-z0-9][a-z0-9-]*$ ]]; then
   echo "refusing Compose project '$PROJECT': the null_fill proof owns only dq-null-fill-proof-* projects" >&2
   exit 2
 fi
-if ! existing_containers="$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")" \
-  || ! existing_volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")"; then
-  echo "refusing Compose project '$PROJECT': cannot list its containers or volumes" >&2
+OWNED="label=com.docker.compose.project=$PROJECT"
+if ! existing_containers="$(docker ps -aq --filter "$OWNED")" \
+  || ! existing_volumes="$(docker volume ls -q --filter "$OWNED")" \
+  || ! existing_networks="$(docker network ls -q --filter "$OWNED")"; then
+  echo "refusing Compose project '$PROJECT': cannot list its containers, volumes or networks" >&2
   exit 2
 fi
-if [[ -n "$existing_containers" || -n "$existing_volumes" ]]; then
-  echo "refusing Compose project '$PROJECT': it already has containers or volumes" >&2
+if [[ -n "$existing_containers" || -n "$existing_volumes" || -n "$existing_networks" ]]; then
+  echo "refusing Compose project '$PROJECT': it already has containers, volumes or networks" >&2
   exit 2
 fi
-unset COMPOSE_PROJECT_NAME
+# Pin the stack to this checkout's Compose file and run its containers as the caller, as
+# make does, so airflow-init never chowns checkout folders to the image's default user.
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE AIRFLOW_PROJ_DIR
+export AIRFLOW_UID="${AIRFLOW_UID:-$(id -u)}"
 CREATED=0
-compose() { docker compose --project-name "$PROJECT" --env-file /dev/null "$@"; }
+compose() {
+  docker compose --project-name "$PROJECT" --env-file /dev/null \
+    --file "$ROOT/docker-compose.yaml" "$@"
+}
 echo "Compose proof project $PROJECT"
 
 unset REGISTRY_PATH
