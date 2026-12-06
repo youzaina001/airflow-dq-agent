@@ -295,12 +295,12 @@ wait_for_hitl() {
 }
 
 assert_hitl_review_body() {
-  printf '%s' "$HTTP_BODY" | python3 - <<'PY'
+  HITL_JSON="$HTTP_BODY" python3 - <<'PY'
 import json
+import os
 import re
-import sys
 
-payload = json.load(sys.stdin)
+payload = json.loads(os.environ["HITL_JSON"])
 body = payload.get("body") or ""
 subject = payload.get("subject") or ""
 assert "null_fill" in subject, f"unexpected HITL subject: {subject!r}"
@@ -316,8 +316,10 @@ for required in (
     assert required in body, f"HITL body missing {required!r}:\n{body}"
 assert "quarantine" not in body.lower(), f"HITL body unexpectedly mentions quarantine:\n{body}"
 cleaned = re.sub(r"\b[0-9a-fA-F]{32,}\b", "", body)
-for forbidden in ("SUBJ-0500", "SUBJ-0501", "SUBJ-0504", "sample_failures", "501", "504"):
+for forbidden in ("SUBJ-0500", "SUBJ-0501", "SUBJ-0504", "sample_failures"):
     assert forbidden not in cleaned, f"HITL body leaked {forbidden!r}:\n{body}"
+for pk in ("501", "504"):
+    assert not re.search(rf"\b{pk}\b", cleaned), f"HITL body leaked PK {pk!r}:\n{body}"
 PY
 }
 
@@ -573,13 +575,14 @@ test "$apply_xcom_event_id" = "$committed_event_id"
 
 # Verify every XCom payload from the approved run is sample-free.
 for task_id in run_suite_task propose_task audit_candidate_task prepare_plan_task "$ADMIT_TASK" "$APPLY_TASK"; do
-  xcom_raw "$approve_run" "$task_id" | python3 - "$task_id" <<'PY'
+  XCOM_JSON="$(xcom_raw "$approve_run" "$task_id")" python3 - "$task_id" <<'PY'
 import json
+import os
 import re
 import sys
 
 task_id = sys.argv[1]
-envelope = json.load(sys.stdin)
+envelope = json.loads(os.environ["XCOM_JSON"])
 value = envelope.get("value")
 raw = value if isinstance(value, str) else json.dumps(value)
 cleaned = re.sub(r"\b[0-9a-fA-F]{32,}\b", "", raw)
