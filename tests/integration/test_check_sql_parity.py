@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from tests.null_fill_helpers import opt_in_null_fill
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.action_definitions import get_governed_action
@@ -255,6 +256,7 @@ def _execute_quarantine_sql_rolled_back(
 def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
     parity_warehouse_dsn: str,
     parity_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seed_warehouse(parity_warehouse_dsn)
     report = run_quality_suite(parity_warehouse_dsn)
@@ -395,11 +397,13 @@ def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
 
     # Controlled null_fill SQL parity on dim_patient.sex inside a rolled-back transaction.
     null_fill = get_governed_action("null_fill")
-    null_fill_rendered = null_fill.render(
-        table="dim_patient",
-        params={"column": "sex", "fill_value": "U"},
-        run_id="parity:null-fill",
-    )
+    with monkeypatch.context() as mp:
+        opt_in_null_fill(mp, "dim_patient")
+        null_fill_rendered = null_fill.render(
+            table="dim_patient",
+            params={"column": "sex", "fill_value": "U"},
+            run_id="parity:null-fill",
+        )
     assert null_fill_rendered.target_sql is not None
     with engine.connect() as connection:
         transaction = connection.begin()

@@ -14,6 +14,7 @@ tables:
     grain: one row per patient_sk
     description: Synthetic subjects for opted-in governed null_fill remediation. No real PII.
     primary_key: [patient_sk]
+    allow_null_fill: true
     columns:
       - name: patient_sk
         dtype: int64

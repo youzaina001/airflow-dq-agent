@@ -273,3 +273,192 @@ def test_use_registry_clears_prior_demo_pipeline_edges(tmp_path: Path) -> None:
     assert LINEAGE.edges == []
     assert get_lineage("child")["upstream"] == ["parent"]
     assert not any(edge.source.startswith("stg_") for edge in LINEAGE.edges)
+
+
+def test_yaml_loader_supports_custom_orphans_dedupe_and_opt_in_null_fill(
+    tmp_path: Path,
+) -> None:
+    good_path = tmp_path / "custom-domains.yaml"
+    good_path.write_text(
+        """\
+tables:
+  - table: ext_parent
+    grain: one row per parent_sk
+    description: Custom parent dimension.
+    primary_key: [parent_sk]
+    columns:
+      - name: parent_sk
+        dtype: int64
+        unique: true
+  - table: ext_child
+    grain: one row per child_sk
+    description: Custom child table with opt-in null_fill.
+    primary_key: [child_sk]
+    allow_null_fill: true
+    foreign_keys:
+      - [parent_sk, ext_parent, parent_sk]
+    columns:
+      - name: child_sk
+        dtype: int64
+        unique: true
+      - name: parent_sk
+        dtype: int64
+      - name: biz_ref
+        dtype: utf8
+      - name: category
+        dtype: utf8
+        nullable: true
+        allowed_values: [A, B, unknown]
+checks:
+  - check_id: ext_child.parent_sk.referential_integrity
+    table: ext_child
+    column: parent_sk
+    dimension: referential_integrity
+    description: parent_sk must exist in ext_parent
+    policies:
+      - action_id: quarantine_orphans
+  - check_id: ext_child.biz_ref.uniqueness
+    table: ext_child
+    column: biz_ref
+    dimension: uniqueness
+    description: biz_ref must be unique
+    business_key: [biz_ref]
+    policies:
+      - action_id: dedupe_keep_min_pk
+        parameters:
+          business_key: [biz_ref]
+  - check_id: ext_child.category.completeness
+    table: ext_child
+    column: category
+    dimension: completeness
+    description: category must be present
+    policies:
+      - action_id: null_fill
+        parameters:
+          fill_value: unknown
+"""
+    )
+    use_registry(good_path)
+
+    report = run_suite_on_frames(
+        {
+            "ext_parent": pl.DataFrame({"parent_sk": [1]}),
+            "ext_child": pl.DataFrame(
+                {
+                    "child_sk": [10, 11, 12, 13],
+                    "parent_sk": [1, 99, 1, 1],
+                    "biz_ref": ["R1", "R2", "R1", "R3"],
+                    "category": pl.Series("category", ["A", "B", "C", None], dtype=pl.String),
+                }
+            ),
+        }
+    )
+    assert len(report.failed_checks) == 3
+
+    class _KeyAwareTargetSets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def __init__(self, keys_by_action: dict[str, frozenset[tuple[int, ...]]]) -> None:
+            self._keys_by_action = keys_by_action
+
+        def resolve(self, *, action_id: str, **_: object) -> TargetSet:
+            keys = self._keys_by_action[action_id]
+            return TargetSet(count=len(keys), fingerprint=f"targets:{action_id}:{len(keys)}")
+
+        def resolve_with_keys(
+            self, *, action_id: str, **_: object
+        ) -> tuple[TargetSet, frozenset[tuple[int, ...]]]:
+            return self.resolve(action_id=action_id), self._keys_by_action[action_id]
+
+    proposal = Proposal(
+        summary="Remediate custom orphan, duplicate, and null category checks.",
+        root_cause_hypothesis="Synthetic test failures across all three checks.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="quarantine_orphans",
+                evidence=[
+                    QualityEvidence(
+                        check_id="ext_child.parent_sk.referential_integrity",
+                        contract_id="warehouse.ext_child",
+                    )
+                ],
+                rationale="Quarantine orphan parent_sk rows.",
+            ),
+            CandidateAction(
+                action_id="dedupe_keep_min_pk",
+                evidence=[
+                    QualityEvidence(
+                        check_id="ext_child.biz_ref.uniqueness",
+                        contract_id="warehouse.ext_child",
+                    )
+                ],
+                rationale="Quarantine duplicate biz_ref rows.",
+            ),
+            CandidateAction(
+                action_id="null_fill",
+                evidence=[
+                    QualityEvidence(
+                        check_id="ext_child.category.completeness",
+                        contract_id="warehouse.ext_child",
+                    )
+                ],
+                rationale="Fill missing category under opt-in contract.",
+            ),
+        ],
+        confidence=0.9,
+    )
+    assert evaluate_proposal(report, proposal).passed is True
+    disjoint_targets = _KeyAwareTargetSets(
+        {
+            "quarantine_orphans": frozenset({(11,)}),
+            "dedupe_keep_min_pk": frozenset({(12,)}),
+            "null_fill": frozenset({(13,)}),
+        }
+    )
+    plan = compile_remediation_plan(report, proposal, target_sets=disjoint_targets)
+    assert plan.blocked is False
+    assert len(plan.items) == 3
+
+    colliding_targets = _KeyAwareTargetSets(
+        {
+            "quarantine_orphans": frozenset({(11,)}),
+            "dedupe_keep_min_pk": frozenset({(11,)}),
+            "null_fill": frozenset({(13,)}),
+        }
+    )
+    colliding_plan = compile_remediation_plan(report, proposal, target_sets=colliding_targets)
+    assert colliding_plan.blocked is True
+
+    saved_contracts = dict(TABLE_CONTRACTS)
+    saved_checks = dict(CHECK_SPECS)
+    closed_path = tmp_path / "closed-null-fill.yaml"
+    closed_path.write_text(
+        """\
+tables:
+  - table: ext_child_closed
+    grain: one row per child_sk
+    description: Custom table without allow_null_fill opt-in.
+    primary_key: [child_sk]
+    columns:
+      - name: child_sk
+        dtype: int64
+        unique: true
+      - name: category
+        dtype: utf8
+        nullable: true
+checks:
+  - check_id: ext_child_closed.category.completeness
+    table: ext_child_closed
+    column: category
+    dimension: completeness
+    description: category must be present
+    policies:
+      - action_id: null_fill
+        parameters:
+          fill_value: unknown
+"""
+    )
+    with pytest.raises(ValueError, match="not allowed on ext_child_closed"):
+        load_registry(closed_path)
+    assert saved_contracts == TABLE_CONTRACTS
+    assert saved_checks == CHECK_SPECS

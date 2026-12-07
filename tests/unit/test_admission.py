@@ -8,6 +8,7 @@ from typing import Literal
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from tests.null_fill_helpers import opt_in_null_fill
 
 from airflow_dq_agent.apply import apply_plan
 from airflow_dq_agent.contracts import (
@@ -873,6 +874,7 @@ def test_cross_table_source_mutation_on_referenced_table_is_refused_before_admis
     """A source-mutating action on a parent table conflicts with orphan checks referencing it."""
     sex_check_id = "dim_patient.sex.completeness"
     orphans_check_id = "fact_visits.patient_sk.referential_integrity"
+    opt_in_null_fill(monkeypatch, "dim_patient")
     sex_spec = CHECK_SPECS[sex_check_id]
     monkeypatch.setitem(
         CHECK_SPECS,

@@ -6,14 +6,17 @@ from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.agent import run_proposal_agent
 from airflow_dq_agent.cli import _drop_table_proposal, _spurious_green_proposal
+from airflow_dq_agent.config import Settings
 from airflow_dq_agent.contracts.models import (
     CandidateAction,
     CheckStatus,
     Proposal,
     QualityEvidence,
+    QualitySuiteReport,
 )
 from airflow_dq_agent.demo import green_report, seeded_failure_report
 from airflow_dq_agent.evals import evaluate_proposal
+from airflow_dq_agent.evals import harness as eval_harness
 
 
 def test_stub_proposal_is_allow_list_grounded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -137,3 +140,118 @@ def test_evaluate_proposal_omits_unexpected_field_input_from_eval_report() -> No
     for score in evaluation.scores:
         assert leaked not in json.dumps(score.details)
         assert leaked not in score.rationale
+
+
+def _forbid_get_settings() -> Settings:
+    raise AssertionError("get_settings must not be called when settings is supplied")
+
+
+def _two_failure_case() -> tuple[QualitySuiteReport, Proposal]:
+    report = seeded_failure_report()
+    completeness = report.get("fact_orders.total_amount.completeness")
+    validity = report.get("fact_orders.status.validity")
+    assert completeness is not None and validity is not None
+    two_failures = report.model_copy(update={"checks": [completeness, validity]})
+    partial_proposal = Proposal(
+        summary="Quarantine orders with missing total_amount only.",
+        root_cause_hypothesis="Required total_amount is NULL.",
+        candidate_actions=[
+            CandidateAction(
+                action_id="quarantine_nulls",
+                evidence=[
+                    QualityEvidence(
+                        check_id=completeness.check_id,
+                        contract_id=completeness.contract_id,
+                    )
+                ],
+                rationale="Handle completeness failure only.",
+            )
+        ],
+        confidence=0.8,
+    )
+    return two_failures, partial_proposal
+
+
+def test_evaluate_proposal_uses_explicit_settings_without_reading_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    two_failures, partial_proposal = _two_failure_case()
+
+    monkeypatch.setenv("EVAL_CITATION_THRESHOLD", "0.1")
+    monkeypatch.setenv("EVAL_GROUNDEDNESS_THRESHOLD", "0.1")
+    monkeypatch.setattr(eval_harness, "get_settings", _forbid_get_settings)
+
+    strict_eval = evaluate_proposal(
+        two_failures,
+        partial_proposal,
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.8,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    citation_strict = strict_eval.get("citation_quality")
+    assert citation_strict is not None
+    assert citation_strict.score == 0.5
+    assert citation_strict.passed is False
+    assert strict_eval.passed is False
+
+    lenient_eval = evaluate_proposal(
+        two_failures,
+        partial_proposal,
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.5,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    citation_lenient = lenient_eval.get("citation_quality")
+    assert citation_lenient is not None
+    assert citation_lenient.score == 0.5
+    assert citation_lenient.passed is True
+
+    invalid_eval = evaluate_proposal(
+        two_failures,
+        {"summary": "Missing required fields."},
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.8,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    assert invalid_eval.passed is False
+    schema_score = invalid_eval.get("schema_validity")
+    assert schema_score is not None and schema_score.passed is False
+
+    incomplete_report = two_failures.model_copy(
+        update={
+            "checks": [
+                two_failures.checks[0],
+                two_failures.checks[1].model_copy(update={"status": CheckStatus.ERROR}),
+            ]
+        }
+    )
+    incomplete_eval = evaluate_proposal(
+        incomplete_report,
+        partial_proposal,
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.5,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    assert incomplete_eval.passed is False
+    suite_score = incomplete_eval.get("suite_completeness")
+    assert suite_score is not None and suite_score.score == 0.0
+
+
+def test_evaluate_proposal_falls_back_to_get_settings_when_settings_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    two_failures, partial_proposal = _two_failure_case()
+    monkeypatch.setenv("EVAL_CITATION_THRESHOLD", "0.4")
+    monkeypatch.setenv("EVAL_GROUNDEDNESS_THRESHOLD", "0.8")
+    use_settings_without_dotenv(monkeypatch)
+    fallback_eval = evaluate_proposal(two_failures, partial_proposal)
+    citation_fallback = fallback_eval.get("citation_quality")
+    assert citation_fallback is not None and citation_fallback.passed is True

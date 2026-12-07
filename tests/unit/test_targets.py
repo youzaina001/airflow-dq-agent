@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Connection, Engine
+from tests.null_fill_helpers import opt_in_null_fill
 from tests.settings_isolation import isolated_settings, use_settings_without_dotenv
 
 from airflow_dq_agent.action_definitions import get_governed_action
@@ -126,8 +127,10 @@ def test_settings_max_target_rows_defaults_reads_env_and_rejects_non_positive(
     ],
 )
 def test_governed_action_render_attaches_limit_and_row_limit_param(
-    action_id: str, table: str, params: dict[str, Any]
+    action_id: str, table: str, params: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if action_id == "null_fill":
+        opt_in_null_fill(monkeypatch, table)
     action = get_governed_action(action_id)
 
     default_step = action.render(table=table, params=params, run_id="render-default")
