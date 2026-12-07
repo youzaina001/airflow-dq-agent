@@ -1,4 +1,5 @@
 import pytest
+from tests.null_fill_helpers import opt_in_null_fill
 
 from airflow_dq_agent.action_definitions import (
     get_governed_action,
@@ -9,6 +10,7 @@ from airflow_dq_agent.catalog import (
     get_lineage,
     get_remediation,
     get_table_contract,
+    list_remediations,
     list_tables,
 )
 from airflow_dq_agent.contracts.models import Dimension
@@ -172,11 +174,7 @@ def test_every_governed_action_derives_its_controlled_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if action_id == "null_fill":
-        monkeypatch.setitem(
-            TABLE_CONTRACTS,
-            spec.table,
-            TABLE_CONTRACTS[spec.table].model_copy(update={"allow_null_fill": True}),
-        )
+        opt_in_null_fill(monkeypatch, spec.table)
     governed = get_governed_action(action_id)
     assert governed.derive_params(spec) == expected_params
     expected_refs = ("dim_customer",) if action_id == "quarantine_orphans" else ()
@@ -197,11 +195,7 @@ def test_every_catalogued_action_owns_validation_and_rendering(
     action_id: str, table: str, params: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if action_id == "null_fill":
-        monkeypatch.setitem(
-            TABLE_CONTRACTS,
-            table,
-            TABLE_CONTRACTS[table].model_copy(update={"allow_null_fill": True}),
-        )
+        opt_in_null_fill(monkeypatch, table)
     action = get_governed_action(action_id)
 
     assert not action.validate_params(table, params)
@@ -348,6 +342,115 @@ def test_custom_tables_can_register_quarantine_orphans_and_dedupe_keep_min_pk() 
                 ],
             )
         assert "ext_composite_pk.biz_key.uniqueness" not in CHECK_SPECS
+    finally:
+        TABLE_CONTRACTS.clear()
+        TABLE_CONTRACTS.update(saved_contracts)
+        CHECK_SPECS.clear()
+        CHECK_SPECS.update(saved_checks)
+
+
+def test_catalog_remediation_metadata_pins_null_fill_opt_in_and_open_reversible_tables() -> None:
+    null_fill_meta = get_remediation("null_fill")
+    assert null_fill_meta["allowed_tables"] is None
+    assert "TableContract.allow_null_fill=True" in str(null_fill_meta["notes"])
+    assert get_remediation("quarantine_orphans")["allowed_tables"] is None
+    assert get_remediation("dedupe_keep_min_pk")["allowed_tables"] is None
+
+    by_id = {item["action_id"]: item["allowed_tables"] for item in list_remediations()}
+    assert by_id["null_fill"] is None
+    assert by_id["quarantine_orphans"] is None
+    assert by_id["dedupe_keep_min_pk"] is None
+
+
+def test_dedupe_and_orphan_derivation_require_matching_check_spec() -> None:
+    saved_contracts = dict(TABLE_CONTRACTS)
+    saved_checks = dict(CHECK_SPECS)
+    try:
+        register_contract(
+            TableContract(
+                table="ext_site",
+                grain="one row per site_sk",
+                description="Custom site dimension.",
+                primary_key=["site_sk"],
+                columns=[ColumnContract(name="site_sk", dtype="int64", unique=True)],
+            )
+        )
+        register_contract(
+            TableContract(
+                table="ext_subject",
+                grain="one row per subject_sk",
+                description="Custom subject table.",
+                primary_key=["subject_sk"],
+                foreign_keys=[("site_sk", "ext_site", "site_sk")],
+                columns=[
+                    ColumnContract(name="subject_sk", dtype="int64", unique=True),
+                    ColumnContract(name="subject_id", dtype="utf8"),
+                    ColumnContract(name="site_sk", dtype="int64"),
+                ],
+            )
+        )
+
+        mismatched_dedupe = CheckSpec(
+            check_id="ext_subject.subject_id.mismatched_dedupe",
+            table="ext_subject",
+            column="subject_id",
+            dimension=Dimension.UNIQUENESS,
+            description="subject_id must be unique",
+            business_key=["subject_id"],
+            policies=[
+                CheckPolicy(
+                    action_id="dedupe_keep_min_pk",
+                    parameters={"business_key": ["site_sk"]},
+                )
+            ],
+        )
+        with pytest.raises(ValueError, match="must match"):
+            register_check(mismatched_dedupe)
+        assert mismatched_dedupe.check_id not in CHECK_SPECS
+
+        wrong_dim_dedupe = CheckSpec(
+            check_id="ext_subject.subject_id.wrong_dim_dedupe",
+            table="ext_subject",
+            column="subject_id",
+            dimension=Dimension.COMPLETENESS,
+            description="subject_id must be present",
+            policies=[
+                CheckPolicy(
+                    action_id="dedupe_keep_min_pk",
+                    parameters={"business_key": ["subject_id"]},
+                )
+            ],
+        )
+        with pytest.raises(ValueError, match="uniqueness"):
+            register_check(wrong_dim_dedupe)
+        assert wrong_dim_dedupe.check_id not in CHECK_SPECS
+
+        omitted_param_dedupe = CheckSpec(
+            check_id="ext_subject.subject_id.uniqueness",
+            table="ext_subject",
+            column="subject_id",
+            dimension=Dimension.UNIQUENESS,
+            description="subject_id must be unique",
+            business_key=["subject_id"],
+            policies=[CheckPolicy(action_id="dedupe_keep_min_pk")],
+        )
+        register_check(omitted_param_dedupe)
+        assert get_governed_action("dedupe_keep_min_pk").derive_params(omitted_param_dedupe) == {
+            "business_key": ["subject_id"],
+            "pk_column": "subject_sk",
+        }
+
+        wrong_dim_orphan = CheckSpec(
+            check_id="ext_subject.site_sk.wrong_dim_orphan",
+            table="ext_subject",
+            column="site_sk",
+            dimension=Dimension.COMPLETENESS,
+            description="site_sk must be present",
+            policies=[CheckPolicy(action_id="quarantine_orphans")],
+        )
+        with pytest.raises(ValueError, match="referential_integrity"):
+            register_check(wrong_dim_orphan)
+        assert wrong_dim_orphan.check_id not in CHECK_SPECS
     finally:
         TABLE_CONTRACTS.clear()
         TABLE_CONTRACTS.update(saved_contracts)

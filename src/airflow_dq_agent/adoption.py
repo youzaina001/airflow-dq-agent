@@ -394,41 +394,70 @@ def provision_restricted_logins(admin_dsn: str) -> RestrictedCredentials:
 
 def register_null_fill_patient_sex() -> None:
     """Register the opted-in dim_patient.sex completeness null_fill Check Policy."""
+    expected_contract = TableContract(
+        table=NULL_FILL_PATIENT_TABLE,
+        grain="one row per patient_sk",
+        description="Synthetic subjects for opted-in governed null_fill remediation. No real PII.",
+        primary_key=["patient_sk"],
+        allow_null_fill=True,
+        columns=[
+            ColumnContract(name="patient_sk", dtype="int64", unique=True),
+            ColumnContract(name="subject_id", dtype="utf8", unique=True),
+            ColumnContract(name="site_sk", dtype="int64"),
+            ColumnContract(
+                name="sex",
+                dtype="utf8",
+                nullable=True,
+                allowed_values=["M", "F", "U"],
+            ),
+            ColumnContract(name="birth_year", dtype="int64"),
+            ColumnContract(name="enrolled_on", dtype="date"),
+        ],
+    )
     expected_policy = CheckPolicy(
         action_id="null_fill",
         parameters={"fill_value": NULL_FILL_PATIENT_VALUE},
     )
     if NULL_FILL_PATIENT_TABLE not in TABLE_CONTRACTS:
-        register_contract(
-            TableContract(
-                table=NULL_FILL_PATIENT_TABLE,
-                grain="one row per patient_sk",
-                description="Synthetic subjects for opted-in governed null_fill remediation. No real PII.",
-                primary_key=["patient_sk"],
-                allow_null_fill=True,
-                columns=[
-                    ColumnContract(name="patient_sk", dtype="int64", unique=True),
-                    ColumnContract(name="subject_id", dtype="utf8", unique=True),
-                    ColumnContract(name="site_sk", dtype="int64"),
-                    ColumnContract(
-                        name="sex",
-                        dtype="utf8",
-                        nullable=True,
-                        allowed_values=["M", "F", "U"],
-                    ),
-                    ColumnContract(name="birth_year", dtype="int64"),
-                    ColumnContract(name="enrolled_on", dtype="date"),
-                ],
-            )
-        )
+        register_contract(expected_contract)
     existing = CHECK_SPECS.get(NULL_FILL_PATIENT_CHECK_ID)
     if existing is not None and existing.policies != [expected_policy]:
         raise ValueError(
             f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with a different Check Policy"
         )
-    if not TABLE_CONTRACTS[NULL_FILL_PATIENT_TABLE].allow_null_fill:
+    live_contract = TABLE_CONTRACTS[NULL_FILL_PATIENT_TABLE]
+    if live_contract.allow_null_fill is not True:
         raise ValueError(
             f"{NULL_FILL_PATIENT_TABLE!r} is already registered with allow_null_fill=False"
+        )
+    if (
+        live_contract.schema_name,
+        live_contract.primary_key,
+        live_contract.columns,
+        live_contract.foreign_keys,
+    ) != (
+        expected_contract.schema_name,
+        expected_contract.primary_key,
+        expected_contract.columns,
+        expected_contract.foreign_keys,
+    ):
+        raise ValueError(
+            f"{NULL_FILL_PATIENT_TABLE!r} is already registered with an incompatible TableContract "
+            f"(got {live_contract.qualified!r})"
+        )
+    if existing is not None and (
+        existing.table,
+        existing.column,
+        existing.dimension,
+        existing.contract_id,
+    ) != (
+        NULL_FILL_PATIENT_TABLE,
+        NULL_FILL_PATIENT_COLUMN,
+        Dimension.COMPLETENESS,
+        expected_contract.contract_id,
+    ):
+        raise ValueError(
+            f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with an incompatible CheckSpec"
         )
     if existing is None:
         register_check(

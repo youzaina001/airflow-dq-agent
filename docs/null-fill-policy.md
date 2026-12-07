@@ -16,7 +16,7 @@ The packaged example targets `warehouse.dim_patient.sex` (`patient_sk` single-co
 Every `null_fill` Check Policy enforces:
 
 1. `dimension` must be `completeness`.
-2. Target table must explicitly opt in via `TableContract.allow_null_fill=True` (default `False`) and have a single-column primary key.
+2. Target table must explicitly opt in via `TableContract.allow_null_fill=True` (strict boolean `StrictBool`, default `False`; unknown `TableContract` fields are forbidden) and have a single-column primary key.
 3. Target column cannot be part of the primary key.
 4. `fill_value` cannot be `NULL`, must coerce to the declared column `dtype`, and must belong to `allowed_values` when declared. An `int64` value must fit the 64-bit range, and an integer for a `float64` column must convert to a float exactly (for example, `9007199254740993` is refused). The review shows the same typed value the `UPDATE` binds.
 5. Candidate proposals can only name `action_id: "null_fill"` and cite failed-check `QualityEvidence`; the compiler derives the target column and fixed fill value from the Check Policy and binds both into the `ApprovalReview` fingerprint.

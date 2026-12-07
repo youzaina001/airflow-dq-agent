@@ -2,6 +2,7 @@
 
 Copy this file into `dags/` only when opting into governed source UPDATEs for
 `warehouse.dim_patient.sex` (setting NULL values to fixed typed value `'U'`).
+Do not load this DAG in the same process registry as `dags/dq_daily.py` (`register_demo()`).
 This action modifies source rows in place and is not reversible with automatic undo.
 
 Safe defaults remain LLM_MODE=stub and APPLY_MODE=off. Set APPLY_MODE=hitl,

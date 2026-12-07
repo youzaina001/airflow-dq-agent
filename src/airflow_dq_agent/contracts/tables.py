@@ -6,7 +6,7 @@ import re
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 DType = Literal["int64", "float64", "utf8", "date", "datetime", "bool"]
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -82,6 +82,8 @@ class ColumnContract(BaseModel):
 
 
 class TableContract(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     table: str
     schema_name: str = "warehouse"
     grain: str
@@ -92,7 +94,7 @@ class TableContract(BaseModel):
         default_factory=list,
         description="(column, ref_table, ref_column)",
     )
-    allow_null_fill: bool = False
+    allow_null_fill: StrictBool = False
 
     @field_validator("table", "schema_name")
     @classmethod

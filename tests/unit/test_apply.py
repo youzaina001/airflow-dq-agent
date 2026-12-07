@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError, OperationalError
+from tests.null_fill_helpers import opt_in_null_fill
 from tests.settings_isolation import use_settings_without_dotenv
 
 import airflow_dq_agent.action_definitions as action_definitions
@@ -1329,11 +1330,7 @@ def test_governed_action_rejects_unknown_column() -> None:
 
 
 def test_null_fill_requires_contract_compatible_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        TABLE_CONTRACTS,
-        "fact_orders",
-        TABLE_CONTRACTS["fact_orders"].model_copy(update={"allow_null_fill": True}),
-    )
+    opt_in_null_fill(monkeypatch, "fact_orders")
     with pytest.raises(ValueError, match="float64"):
         get_governed_action("null_fill").render(
             table="fact_orders",

@@ -8,6 +8,7 @@ from typing import Literal
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from tests.null_fill_helpers import opt_in_null_fill
 
 from airflow_dq_agent.apply import apply_plan
 from airflow_dq_agent.contracts import (
@@ -25,7 +26,6 @@ from airflow_dq_agent.contracts import (
     TargetSet,
 )
 from airflow_dq_agent.contracts.fingerprints import report_payload_fingerprint
-from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.hitl import record_human_decision
@@ -874,11 +874,7 @@ def test_cross_table_source_mutation_on_referenced_table_is_refused_before_admis
     """A source-mutating action on a parent table conflicts with orphan checks referencing it."""
     sex_check_id = "dim_patient.sex.completeness"
     orphans_check_id = "fact_visits.patient_sk.referential_integrity"
-    monkeypatch.setitem(
-        TABLE_CONTRACTS,
-        "dim_patient",
-        TABLE_CONTRACTS["dim_patient"].model_copy(update={"allow_null_fill": True}),
-    )
+    opt_in_null_fill(monkeypatch, "dim_patient")
     sex_spec = CHECK_SPECS[sex_check_id]
     monkeypatch.setitem(
         CHECK_SPECS,

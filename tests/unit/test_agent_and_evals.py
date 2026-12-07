@@ -12,6 +12,7 @@ from airflow_dq_agent.contracts.models import (
     CheckStatus,
     Proposal,
     QualityEvidence,
+    QualitySuiteReport,
 )
 from airflow_dq_agent.demo import green_report, seeded_failure_report
 from airflow_dq_agent.evals import evaluate_proposal
@@ -141,9 +142,11 @@ def test_evaluate_proposal_omits_unexpected_field_input_from_eval_report() -> No
         assert leaked not in score.rationale
 
 
-def test_evaluate_proposal_uses_explicit_settings_without_reading_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _forbid_get_settings() -> Settings:
+    raise AssertionError("get_settings must not be called when settings is supplied")
+
+
+def _two_failure_case() -> tuple[QualitySuiteReport, Proposal]:
     report = seeded_failure_report()
     completeness = report.get("fact_orders.total_amount.completeness")
     validity = report.get("fact_orders.status.validity")
@@ -166,16 +169,17 @@ def test_evaluate_proposal_uses_explicit_settings_without_reading_env(
         ],
         confidence=0.8,
     )
+    return two_failures, partial_proposal
+
+
+def test_evaluate_proposal_uses_explicit_settings_without_reading_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    two_failures, partial_proposal = _two_failure_case()
 
     monkeypatch.setenv("EVAL_CITATION_THRESHOLD", "0.1")
     monkeypatch.setenv("EVAL_GROUNDEDNESS_THRESHOLD", "0.1")
-    monkeypatch.setattr(
-        eval_harness,
-        "get_settings",
-        lambda: (_ for _ in ()).throw(
-            AssertionError("get_settings must not be called when settings is supplied")
-        ),
-    )
+    monkeypatch.setattr(eval_harness, "get_settings", _forbid_get_settings)
 
     strict_eval = evaluate_proposal(
         two_failures,
@@ -216,12 +220,38 @@ def test_evaluate_proposal_uses_explicit_settings_without_reading_env(
         ),
     )
     assert invalid_eval.passed is False
-    assert invalid_eval.get("schema_validity") is not None
-    assert invalid_eval.get("schema_validity").passed is False  # type: ignore[union-attr]
+    schema_score = invalid_eval.get("schema_validity")
+    assert schema_score is not None and schema_score.passed is False
 
-    monkeypatch.undo()
+    incomplete_report = two_failures.model_copy(
+        update={
+            "checks": [
+                two_failures.checks[0],
+                two_failures.checks[1].model_copy(update={"status": CheckStatus.ERROR}),
+            ]
+        }
+    )
+    incomplete_eval = evaluate_proposal(
+        incomplete_report,
+        partial_proposal,
+        settings=Settings(
+            _env_file=None,
+            eval_citation_threshold=0.5,
+            eval_groundedness_threshold=0.8,
+        ),
+    )
+    assert incomplete_eval.passed is False
+    suite_score = incomplete_eval.get("suite_completeness")
+    assert suite_score is not None and suite_score.score == 0.0
+
+
+def test_evaluate_proposal_falls_back_to_get_settings_when_settings_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    two_failures, partial_proposal = _two_failure_case()
     monkeypatch.setenv("EVAL_CITATION_THRESHOLD", "0.4")
     monkeypatch.setenv("EVAL_GROUNDEDNESS_THRESHOLD", "0.8")
     use_settings_without_dotenv(monkeypatch)
     fallback_eval = evaluate_proposal(two_failures, partial_proposal)
-    assert fallback_eval.get("citation_quality").passed is True  # type: ignore[union-attr]
+    citation_fallback = fallback_eval.get("citation_quality")
+    assert citation_fallback is not None and citation_fallback.passed is True

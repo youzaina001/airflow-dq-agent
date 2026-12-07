@@ -4,7 +4,18 @@
 
 ### Changed
 
-- **Breaking (Policy Snapshot):** Added fail-closed `TableContract.allow_null_fill: bool = False` opt-in enforcement on `null_fill` while lifting hardcoded demo `allowed_tables` sets (`allowed_tables=None`) on `null_fill`, `quarantine_orphans`, and `dedupe_keep_min_pk`. Because `TableContract` and `RemediationAction.allowed_tables` enter canonical policy serialization, compiled `Policy Snapshot` fingerprints change intentionally. Finish or reject pending approvals and re-run DAGs for a fresh plan and review after upgrading.
+- **Breaking (Policy Snapshot):** Added strict-boolean fail-closed
+  `TableContract.allow_null_fill: StrictBool = False` opt-in enforcement on
+  `null_fill` (with `extra="forbid"` on `TableContract`) and lifted hardcoded
+  demo `allowed_tables` sets (`allowed_tables=None`) across `null_fill`,
+  `quarantine_orphans`, and `dedupe_keep_min_pk`. Any contracted table may now
+  register `quarantine_orphans` and `dedupe_keep_min_pk`, bound to `CheckSpec`
+  foreign-key and `business_key` rules. Because `TableContract` and
+  `RemediationAction.allowed_tables` enter canonical policy serialization, this
+  release documents and versions an intentional `Policy Snapshot` fingerprint
+  change while `RENDERER_VERSION` stays `controlled-renderer-v2` (rendered SQL
+  templates did not change). Finish or reject pending Human Decisions and
+  re-run DAGs for a fresh plan and Human Decision after upgrading.
 - **Breaking:** Every `ApprovalReview` item now carries `column`,
   `fill_value`, `effect_kind`, `effect`, and `reversibility`, which changes the
   review fingerprint that apply admission recomputes. An approval recorded
@@ -43,7 +54,9 @@
 
 ### Added
 
-- Optional `settings: Settings | None = None` parameter on `evaluate_proposal` so callers and offline evaluators can pass deterministic thresholds without reading process `.env` state on each call.
+- Optional `settings: Settings | None = None` parameter on `evaluate_proposal`
+  so callers and offline evaluators can pass deterministic thresholds without
+  reading process `.env` state on each call.
 - Governed, opted-in `null_fill` remediation for disposable
   `warehouse.dim_patient.sex` rows, with whole-plan human approval of the exact
   typed value and target set, and an example DAG

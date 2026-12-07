@@ -345,15 +345,31 @@ checks:
             "ext_parent": pl.DataFrame({"parent_sk": [1]}),
             "ext_child": pl.DataFrame(
                 {
-                    "child_sk": [10, 11, 12],
-                    "parent_sk": [1, 99, 1],
-                    "biz_ref": ["R1", "R1", "R2"],
-                    "category": pl.Series("category", ["A", "B", None], dtype=pl.String),
+                    "child_sk": [10, 11, 12, 13],
+                    "parent_sk": [1, 99, 1, 1],
+                    "biz_ref": ["R1", "R2", "R1", "R3"],
+                    "category": pl.Series("category", ["A", "B", "C", None], dtype=pl.String),
                 }
             ),
         }
     )
     assert len(report.failed_checks) == 3
+
+    class _KeyAwareTargetSets:
+        warehouse_environment_id = "localhost:5433/warehouse"
+
+        def __init__(self, keys_by_action: dict[str, frozenset[tuple[int, ...]]]) -> None:
+            self._keys_by_action = keys_by_action
+
+        def resolve(self, *, action_id: str, **_: object) -> TargetSet:
+            keys = self._keys_by_action[action_id]
+            return TargetSet(count=len(keys), fingerprint=f"targets:{action_id}:{len(keys)}")
+
+        def resolve_with_keys(
+            self, *, action_id: str, **_: object
+        ) -> tuple[TargetSet, frozenset[tuple[int, ...]]]:
+            return self.resolve(action_id=action_id), self._keys_by_action[action_id]
+
     proposal = Proposal(
         summary="Remediate custom orphan, duplicate, and null category checks.",
         root_cause_hypothesis="Synthetic test failures across all three checks.",
@@ -392,8 +408,26 @@ checks:
         confidence=0.9,
     )
     assert evaluate_proposal(report, proposal).passed is True
-    plan = compile_remediation_plan(report, proposal, target_sets=_TargetSets())
+    disjoint_targets = _KeyAwareTargetSets(
+        {
+            "quarantine_orphans": frozenset({(11,)}),
+            "dedupe_keep_min_pk": frozenset({(12,)}),
+            "null_fill": frozenset({(13,)}),
+        }
+    )
+    plan = compile_remediation_plan(report, proposal, target_sets=disjoint_targets)
     assert plan.blocked is False
+    assert len(plan.items) == 3
+
+    colliding_targets = _KeyAwareTargetSets(
+        {
+            "quarantine_orphans": frozenset({(11,)}),
+            "dedupe_keep_min_pk": frozenset({(11,)}),
+            "null_fill": frozenset({(13,)}),
+        }
+    )
+    colliding_plan = compile_remediation_plan(report, proposal, target_sets=colliding_targets)
+    assert colliding_plan.blocked is True
 
     saved_contracts = dict(TABLE_CONTRACTS)
     saved_checks = dict(CHECK_SPECS)

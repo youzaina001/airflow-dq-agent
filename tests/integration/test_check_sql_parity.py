@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from tests.null_fill_helpers import opt_in_null_fill
 from tests.settings_isolation import use_settings_without_dotenv
 
 from airflow_dq_agent.action_definitions import get_governed_action
@@ -31,7 +32,7 @@ from airflow_dq_agent.contracts.models import (
     Proposal,
     QualityEvidence,
 )
-from airflow_dq_agent.contracts.tables import TABLE_CONTRACTS, get_table_contract
+from airflow_dq_agent.contracts.tables import get_table_contract
 from airflow_dq_agent.demo import seed_warehouse
 from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.planning import compile_remediation_plan
@@ -397,11 +398,7 @@ def test_suite_sample_sql_and_target_resolution_agree_on_postgres(
     # Controlled null_fill SQL parity on dim_patient.sex inside a rolled-back transaction.
     null_fill = get_governed_action("null_fill")
     with monkeypatch.context() as mp:
-        mp.setitem(
-            TABLE_CONTRACTS,
-            "dim_patient",
-            TABLE_CONTRACTS["dim_patient"].model_copy(update={"allow_null_fill": True}),
-        )
+        opt_in_null_fill(mp, "dim_patient")
         null_fill_rendered = null_fill.render(
             table="dim_patient",
             params={"column": "sex", "fill_value": "U"},

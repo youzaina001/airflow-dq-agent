@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.null_fill_helpers import opt_in_null_fill
 
 from airflow_dq_agent import action_definitions
 from airflow_dq_agent.apply import apply_plan, dry_run_plan
@@ -32,7 +33,7 @@ from airflow_dq_agent.evals import evaluate_plan
 from airflow_dq_agent.planning import compile_remediation_plan, current_policy_fingerprint
 from airflow_dq_agent.planning.admission import create_apply_admission
 from airflow_dq_agent.planning.review import build_approval_review
-from airflow_dq_agent.quality.registry import CHECK_SPECS
+from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy
 from airflow_dq_agent.traces import InMemoryAuditRepository
 from airflow_dq_agent.traces.lineage import decision_event, review_event
 
@@ -410,3 +411,56 @@ def test_source_fk_removal_fails_eval_and_refuses_admission_without_crashing(
             audit_repository=repository,
         )
     _assert_safe_refusal(refused.value)
+
+
+def test_withdrawing_allow_null_fill_refuses_admission_dry_run_and_apply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    check_id = "dim_patient.sex.completeness"
+    opt_in_null_fill(monkeypatch, "dim_patient")
+    spec = CHECK_SPECS[check_id]
+    monkeypatch.setitem(
+        CHECK_SPECS,
+        check_id,
+        spec.model_copy(
+            update={
+                "policies": [CheckPolicy(action_id="null_fill", parameters={"fill_value": "U"})]
+            }
+        ),
+    )
+    plan, evaluation, report = _compile_and_evaluate(check_id, "null_fill")
+    decision, repository = _bound_approval(plan, evaluation)
+    admission = create_apply_admission(
+        plan, evaluation, decision, now=NOW, report=report, audit_repository=repository
+    )
+
+    monkeypatch.setitem(
+        TABLE_CONTRACTS,
+        "dim_patient",
+        TABLE_CONTRACTS["dim_patient"].model_copy(update={"allow_null_fill": False}),
+    )
+
+    drifted_eval = evaluate_plan(plan)
+    assert not drifted_eval.passed
+    policy_score = next(score for score in drifted_eval.scores if score.name == "policy_snapshot")
+    assert policy_score.score == 0.0
+
+    with pytest.raises(PermissionError, match="policy snapshot drifted") as refused_admission:
+        create_apply_admission(
+            plan, evaluation, decision, now=NOW, report=report, audit_repository=repository
+        )
+    _assert_safe_refusal(refused_admission.value)
+
+    with pytest.raises(PermissionError, match="policy snapshot drifted") as refused_dry_run:
+        dry_run_plan(plan, evaluation, report=report)
+    _assert_safe_refusal(refused_dry_run.value)
+
+    with pytest.raises(PermissionError, match="policy snapshot drifted") as refused_apply:
+        apply_plan(
+            plan,
+            evaluation,
+            apply_admission=admission,
+            report=report,
+            clock=lambda: NOW,
+        )
+    _assert_safe_refusal(refused_apply.value)

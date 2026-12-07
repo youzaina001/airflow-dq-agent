@@ -339,7 +339,7 @@ _INT64_MAX = 2**63 - 1
 
 
 def _validate_null_fill(contract: TableContract, params: dict[str, Any]) -> list[str]:
-    if not contract.allow_null_fill:
+    if contract.allow_null_fill is not True:
         return [
             f"null_fill is not allowed on {contract.table}: "
             "set TableContract.allow_null_fill=True to opt in"
@@ -424,6 +424,8 @@ def _referenced_tables_orphans(spec: CheckSpec, contract: TableContract) -> tupl
 def _derive_orphans(
     spec: CheckSpec, contract: TableContract, params: dict[str, Any]
 ) -> dict[str, Any]:
+    if spec.dimension is not Dimension.REFERENTIAL_INTEGRITY:
+        raise ValueError("quarantine_orphans policy requires a referential_integrity check")
     foreign_key = _require_foreign_key(spec, contract)
     return {
         **params,
@@ -434,8 +436,28 @@ def _derive_orphans(
     }
 
 
-def _derive_dedupe(_: CheckSpec, contract: TableContract, params: dict[str, Any]) -> dict[str, Any]:
-    return {**params, "pk_column": _single_pk(contract)}
+def _derive_dedupe(
+    spec: CheckSpec, contract: TableContract, params: dict[str, Any]
+) -> dict[str, Any]:
+    if spec.dimension is not Dimension.UNIQUENESS:
+        raise ValueError("dedupe_keep_min_pk policy requires a uniqueness check")
+    if not spec.business_key:
+        raise ValueError("dedupe_keep_min_pk policy requires a check business_key")
+    expected_key = list(spec.business_key)
+    if "business_key" in params:
+        raw_key = params["business_key"]
+        if isinstance(raw_key, str):
+            supplied_key: list[Any] | None = [raw_key]
+        elif isinstance(raw_key, (list, tuple)):
+            supplied_key = list(raw_key)
+        else:
+            supplied_key = None
+        if supplied_key != expected_key:
+            raise ValueError(
+                f"dedupe_keep_min_pk policy business_key {raw_key!r} must match "
+                f"check business_key {expected_key!r}"
+            )
+    return {**params, "business_key": expected_key, "pk_column": _single_pk(contract)}
 
 
 def _derive_null_fill(
