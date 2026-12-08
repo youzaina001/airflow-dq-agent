@@ -4,6 +4,10 @@ This context defines how quality evidence may justify a proposed data remediatio
 
 ## Language
 
+**Quality Suite Report**:
+The outcome of one run of the deterministic quality suite: every check's status and counts, and whether the suite completed.
+_Avoid_: DQ result, scan output
+
 **Remediation Plan**:
 A checked collection of remediation steps for one quality suite report, where every step is justified by one or more failed checks from that report.
 _Avoid_: Fix list, action list
@@ -71,3 +75,17 @@ _Avoid_: Unvalidated persist, hand-stitched audit id
 **Decision Fingerprint**:
 The canonical digest of a Human Decision payload covering decision_id, outcome, actor, note, and decided_at.
 _Avoid_: Review fingerprint, audit event id
+
+### Judging proposals outside the workflow
+
+**Verifier**:
+The side-effect-free judgement of a **Candidate Proposal** against a **Quality Suite Report**: candidate evaluation, then compilation into a **Remediation Plan** and its evaluation. It records no **Audit Lineage** and grants no authority.
+_Avoid_: Reward, grader, judge
+
+**Verdict**:
+The **Verifier**'s answer for one **Candidate Proposal**: authorized, or refused with the reasons of the stage that refused it.
+_Avoid_: Score, approval, Human Decision
+
+**Stub Proposer**:
+The deterministic proposer that makes no model call: it cites each failed check and requests that check's first declared **Check Policy** action, and abstains on an incomplete or fully passing **Quality Suite Report**.
+_Avoid_: Mock model, rule agent

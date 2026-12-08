@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,7 @@ from airflow_dq_agent.contracts.tables import (
     get_table_contract,
     register_contract,
 )
-from airflow_dq_agent.lineage.graph import clear_lineage
+from airflow_dq_agent.lineage.graph import LINEAGE, clear_lineage, register_lineage_edges
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckSpec, register_check
 
 
@@ -95,9 +97,33 @@ def load_registry(path: str | Path) -> None:
         raise
 
 
-def use_registry(path: str | Path) -> None:
-    """Replace in-process catalogs with the one selected registry file."""
+def clear_registry() -> None:
+    """Empty the in-process registry: table contracts, check specs and registered lineage."""
     TABLE_CONTRACTS.clear()
     CHECK_SPECS.clear()
     clear_lineage()
+
+
+def use_registry(path: str | Path) -> None:
+    """Replace in-process catalogs with the one selected registry file."""
+    clear_registry()
     load_registry(path)
+
+
+@contextmanager
+def preserved_registry() -> Iterator[None]:
+    """Restore the whole in-process registry on exit, whatever the block loaded or cleared.
+
+    Callers that swap registries (one per scenario, split or test) use this instead of
+    snapshotting module globals themselves, so a registry added here is restored everywhere.
+    """
+    contracts = dict(TABLE_CONTRACTS)
+    checks = dict(CHECK_SPECS)
+    edges = list(LINEAGE.edges)
+    try:
+        yield
+    finally:
+        clear_registry()
+        TABLE_CONTRACTS.update(contracts)
+        CHECK_SPECS.update(checks)
+        register_lineage_edges(edges)

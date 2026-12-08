@@ -2,7 +2,24 @@
 
 ## Unreleased
 
+### Added
+
+- `airflow_dq_agent.verifier`, the supported interface for downstream
+  consumers such as `dq-agent-rlvr` (ADR-0005). `verify_proposal(report,
+  proposal, *, target_sets, settings=None)` returns a `Verdict` (candidate
+  evaluation, compiled plan, plan evaluation, `authorized`,
+  `refusal_reasons`) and persists nothing. The module also exports the
+  target-set protocols, `fingerprint_target_rows`, `stub_proposal`,
+  `use_registry`, `clear_registry` and `preserved_registry`.
+
 ### Changed
+
+- Promoted three private names that `dq-agent-rlvr` already depended on:
+  `agent.runner._stub_proposal` is now `stub_proposal`,
+  `planning.targets._fingerprint_target_rows` is now
+  `fingerprint_target_rows`, and `planning.compiler._KeyAwareTargetSetResolver`
+  is now `KeyAwareTargetSetResolver`. The private spellings are removed.
+- Renamed the domain glossary from `CONTEXT.md` to `GLOSSARY.md`.
 
 - **Breaking (Policy Snapshot):** Added strict-boolean fail-closed
   `TableContract.allow_null_fill: StrictBool = False` opt-in enforcement on

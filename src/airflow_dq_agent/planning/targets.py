@@ -24,7 +24,7 @@ class TargetSetRechecker(Protocol):
     def recheck(self, connection: Connection, item: ExecutablePlanItem) -> TargetSet: ...
 
 
-def _fingerprint_target_rows(table: str, rows: list[tuple[Any, ...]]) -> str:
+def fingerprint_target_rows(table: str, rows: list[tuple[Any, ...]]) -> str:
     """Fingerprint ordered primary-key tuples without retaining them in a plan or audit event."""
     return canonical_fingerprint({"table": table, "primary_keys": rows})
 
@@ -156,7 +156,7 @@ class PostgresTargetSetResolver:
             connection, target_sql, params, table, max_rows=max_rows
         )
         return (
-            TargetSet(count=len(rows), fingerprint=_fingerprint_target_rows(table, rows)),
+            TargetSet(count=len(rows), fingerprint=fingerprint_target_rows(table, rows)),
             frozenset(rows),
         )
 
@@ -172,4 +172,4 @@ class PostgresTargetSetResolver:
         rows = PostgresTargetSetResolver._fetch_target_rows(
             connection, target_sql, params, table, max_rows=max_rows
         )
-        return TargetSet(count=len(rows), fingerprint=_fingerprint_target_rows(table, rows))
+        return TargetSet(count=len(rows), fingerprint=fingerprint_target_rows(table, rows))

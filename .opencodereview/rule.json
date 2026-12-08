@@ -6,7 +6,7 @@
     "examples/**/*.py",
     ".github/workflows/**/*.yml",
     "README.md",
-    "CONTEXT.md",
+    "GLOSSARY.md",
     "docs/**/*.md"
   ],
   "exclude": [
@@ -73,7 +73,7 @@
     {
       "path": "**/*.md",
       "merge_system_rule": true,
-      "rule": "Docs must use the CONTEXT.md glossary exactly: Remediation Plan, Quality Evidence, Candidate Proposal, Remediation Target Set, Check Policy, Policy Snapshot, Audit Lineage, Apply Admission, Human Decision, Decision Recording, Decision Fingerprint. Do not introduce synonyms the glossary marks as avoided. Flag claims that the model supplies SQL, target keys, or values, or that imply apply is enabled by default."
+      "rule": "Docs must use the GLOSSARY.md glossary exactly: Remediation Plan, Quality Evidence, Candidate Proposal, Remediation Target Set, Check Policy, Policy Snapshot, Audit Lineage, Apply Admission, Human Decision, Decision Recording, Decision Fingerprint. Do not introduce synonyms the glossary marks as avoided. Flag claims that the model supplies SQL, target keys, or values, or that imply apply is enabled by default."
     }
   ]
 }

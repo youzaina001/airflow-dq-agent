@@ -18,7 +18,7 @@ OCR is an advisory reviewer, not a gate. The deterministic loop (`make check`,
 `.opencodereview/rule.json` is the highest-priority project layer in OCR's
 four-layer rule chain (`--rule` > project > `~/.opencodereview/rule.json` >
 embedded system rules). It adds the governed-data-quality boundaries from
-`CONTEXT.md` on top of the built-in Python rules:
+`GLOSSARY.md` on top of the built-in Python rules:
 
 - the live proposer stays read-only and a Candidate Proposal stays untrusted;
 - `GovernedAction` registrations own their full lifecycle;

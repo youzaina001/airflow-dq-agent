@@ -144,6 +144,25 @@ apply against an adopter table are proven by
 swapping that registration into `dq_daily`. Keep `APPLY_MODE=off` until a passing
 plan should request approval.
 
+## Verify proposals outside Airflow
+
+Code outside this repository, such as the `dq-agent-rlvr` rewards, judges a
+Candidate Proposal through one interface, `airflow_dq_agent.verifier`
+([ADR-0005](docs/adr/0005-one-verifier-interface-for-downstream-consumers.md)):
+
+```python
+from airflow_dq_agent.verifier import stub_proposal, verify_proposal
+
+verdict = verify_proposal(report, stub_proposal(report), target_sets=my_resolver)
+verdict.authorized       # candidate passed, plan compiled unblocked, plan evaluation passed
+verdict.refusal_reasons  # reasons from the stage that refused
+```
+
+A Verdict records no Audit Lineage and grants no authority. An in-memory
+`target_sets` adapter must fingerprint rows with `fingerprint_target_rows` so
+its plans match the warehouse resolver's. Use `preserved_registry()` around
+code that swaps registries.
+
 ## Configured Shadow Review
 
 Shadow Review records an evaluated, sample-free Remediation Plan review in PostgreSQL
@@ -415,7 +434,8 @@ src/airflow_dq_agent/
   traces/                # append-only JSONL and optional Postgres mirror
   warehouse/             # DSN/engine helpers (no demo schema)
   demo/                  # optional synthetic warehouse, seed, fixtures, and catalog MCP
-  load.py                # YAML registry loader
+  load.py                # YAML registry loader and registry lifecycle
+  verifier.py            # side-effect-free Verifier interface for downstream consumers
 dags/dq_daily.py         # synthetic Airflow demo used by compose-smoke
 evals/cases/             # portable deterministic evaluation cases
 examples/                # adopter YAML, external-invoice DAG, and registration example

@@ -46,7 +46,7 @@ class TargetSetResolver(Protocol):
 
 
 @runtime_checkable
-class _KeyAwareTargetSetResolver(Protocol):
+class KeyAwareTargetSetResolver(Protocol):
     """Optional resolver seam returning transient PK tuples for compile-time overlap checks."""
 
     def resolve_with_keys(
@@ -228,7 +228,7 @@ def compile_remediation_plan(
                     raise ValueError("one plan item cannot target more than one contracted table")
                 row_keys: frozenset[tuple[Any, ...]] | None = None
                 try:
-                    if isinstance(target_sets, _KeyAwareTargetSetResolver):
+                    if isinstance(target_sets, KeyAwareTargetSetResolver):
                         target_set, row_keys = target_sets.resolve_with_keys(
                             report_run_id=report.run_id,
                             check_id=specs[0].check_id,

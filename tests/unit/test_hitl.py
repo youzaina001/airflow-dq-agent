@@ -407,7 +407,7 @@ def test_dag_skips_honest_non_approve_and_refuses_invalid_decisions() -> None:
 
 
 def test_glossary_names_decision_recording_and_fingerprint() -> None:
-    text = (Path(__file__).resolve().parents[2] / "CONTEXT.md").read_text(encoding="utf-8")
+    text = (Path(__file__).resolve().parents[2] / "GLOSSARY.md").read_text(encoding="utf-8")
     recording = text[text.index("**Decision Recording**") : text.index("**Decision Fingerprint**")]
     fingerprint = text[text.index("**Decision Fingerprint**") :]
     assert "validate" in recording.lower()

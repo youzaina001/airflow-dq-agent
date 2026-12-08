@@ -102,7 +102,12 @@ def build_prompt(report: QualitySuiteReport) -> str:
     )
 
 
-def _stub_proposal(report: QualitySuiteReport) -> Proposal:
+def stub_proposal(report: QualitySuiteReport) -> Proposal:
+    """Return the deterministic rule baseline: each failed check's first declared policy.
+
+    Abstains on an incomplete or green report. It makes no model call and never
+    reads samples, so it is the floor any learned proposer has to beat.
+    """
     if report.incomplete:
         return Proposal(
             summary=report.outcome_summary(),
@@ -318,7 +323,7 @@ def run_proposal_agent(report: QualitySuiteReport) -> AgentRun:
     prompt = build_prompt(report)
     if settings.llm_mode == "stub":
         return AgentRun(
-            proposal=_stub_proposal(report), prompt=prompt, tool_calls=[], llm_mode="stub"
+            proposal=stub_proposal(report), prompt=prompt, tool_calls=[], llm_mode="stub"
         )
     if settings.llm_mode == "replay":
         if settings.replay_trace_path is None:
