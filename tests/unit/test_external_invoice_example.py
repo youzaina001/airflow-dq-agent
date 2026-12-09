@@ -626,8 +626,8 @@ def test_documentation_and_makefile_sync_provider_pin_walkthrough_setup_and_inte
     dag = EXAMPLE_DAG.read_text(encoding="utf-8")
     makefile = (REPO / "Makefile").read_text(encoding="utf-8")
 
-    assert "apache-airflow-providers-standard==1.21.0" in readme
-    assert "apache-airflow-providers-standard==1.21.0" in dag
+    assert "apache-airflow-providers-standard==1.22.0" in readme
+    assert "apache-airflow-providers-standard==1.22.0" in dag
     assert "1.12.1" not in readme
     assert "1.12.1" not in dag
     assert "site/index.html" in readme
