@@ -1,6 +1,6 @@
 # Release evidence checklist
 
-Pinned candidate: `b740832`, verified on 5 December 2026. Superseded by HEAD `2d41a6f`: the evidence below records that pinned candidate and was not rerun for HEAD.
+Pinned candidate: `b740832`, verified on 5 December 2026. Superseded record: the evidence below was not rerun for any later commit.
 
 Pin the candidate commit before collecting evidence for the deterministic adoption release. Record the commands, outcomes, and links to the run, jobs, and coverage JSON from that commit. Any skipped or failed required infrastructure check leaves the candidate incomplete. [Release gate #12](https://github.com/youzaina001/airflow-dq-agent/issues/12)
 
