@@ -19,6 +19,14 @@
     <p>The reader creates and owns the Neon project on the free plan and adds no payment method, so a quota breach suspends the project instead of charging them. Free-plan compute scales to zero after 5 minutes and cannot be disabled. The reader controls the lifecycle of that project (keep, suspend, or delete it). The connection string and the generated role passwords stay on the reader's machine.</p>
     <p>There is no hosted Airflow service and no custom domain in this release. Airflow's interface, scheduler, and metadata database stay on the reader's machine. The warehouse is the reader's Neon project. The steps are in the <a href="walkthrough.html">walkthrough</a>.</p>
     <p>A live model is optional. The walkthrough uses the default stub Candidate Proposal and needs no model credential. Start with the installation steps in the walkthrough, or browse the <a href="https://github.com/youzaina001/airflow-dq-agent">project repository</a>.</p>
+    <h2>Database-free demo</h2>
+    <p>Run <code>make demo</code> for the stub run with apply off. An excerpt:</p>
+    <pre>suite: completed: 11 passed, 12 failed, 0 errors
+candidate: 12 action request(s), mode=stub
+proposal eval: PASS (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=1.00)
+apply skipped (APPLY_MODE=off)
+drop-table eval: FAIL (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=0.00, allowlist_compliance=0.00, check_policy=0.00)
+green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedness=0.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=0.00)</pre>
     <h2>Words for the governed path</h2>
     <p>Quality Evidence is a reference to a specific failed check in one quality suite report. A Candidate Proposal may request remediations, but it has no authority until compilation produces a Remediation Plan. Check Policy remains the reviewed law for what may be compiled.</p>
     <p>A CLI Shadow Review records an evaluated, sample-free Remediation Plan in PostgreSQL Audit Lineage. It does not take a Human Decision and it does not create an Apply Admission. Apply in this release is Quarantine only: a copy of the authorized Remediation Target Set, not a repair of source rows.</p>
