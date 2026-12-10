@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import sys
+import tomllib
 import types
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -626,8 +627,20 @@ def test_documentation_and_makefile_sync_provider_pin_walkthrough_setup_and_inte
     dag = EXAMPLE_DAG.read_text(encoding="utf-8")
     makefile = (REPO / "Makefile").read_text(encoding="utf-8")
 
-    assert "apache-airflow-providers-standard==1.21.0" in readme
-    assert "apache-airflow-providers-standard==1.21.0" in dag
+    pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    declared = [
+        *pyproject["project"].get("dependencies", []),
+        *(
+            dep
+            for group in pyproject["project"].get("optional-dependencies", {}).values()
+            for dep in group
+        ),
+    ]
+    provider_pins = [dep for dep in declared if dep.startswith("apache-airflow-providers-standard")]
+    assert len(provider_pins) == 1
+    provider_pin = provider_pins[0]
+    assert provider_pin in readme
+    assert provider_pin in dag
     assert "1.12.1" not in readme
     assert "1.12.1" not in dag
     assert "site/index.html" in readme

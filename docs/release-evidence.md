@@ -1,5 +1,7 @@
 # Release evidence checklist
 
+Pinned candidate: `b740832`, verified on 5 December 2026. Superseded record: the evidence below was not rerun for any later commit.
+
 Pin the candidate commit before collecting evidence for the deterministic adoption release. Record the commands, outcomes, and links to the run, jobs, and coverage JSON from that commit. Any skipped or failed required infrastructure check leaves the candidate incomplete. [Release gate #12](https://github.com/youzaina001/airflow-dq-agent/issues/12)
 
 ## Candidate verified on 5 December 2026
@@ -42,4 +44,4 @@ The downloaded `coverage.json` reproduced 573/658 with branch collection enabled
 
 ### Release claims
 
-`LLM_MODE=stub` and `APPLY_MODE=off` remain the defaults. Shadow Review persists minimized Audit Lineage and stops before Human Decision and Apply Admission. Governed `quarantine_nulls` copies authorized rows into quarantine and leaves the source intact. The separate `null_fill` source repair policy requires #10. Live proposal smoke is optional and outside this deterministic gate, which runs without model credentials or live model calls. [Null-fill #10](https://github.com/youzaina001/airflow-dq-agent/issues/10) · [Live proposals #6](https://github.com/youzaina001/airflow-dq-agent/issues/6)
+`LLM_MODE=stub` and `APPLY_MODE=off` remain the defaults. Shadow Review persists minimized Audit Lineage and stops before Human Decision and Apply Admission. Governed `quarantine_nulls` copies authorized rows into quarantine and leaves the source intact. The separate `null_fill` source repair policy was pending #10 at that pinned candidate; it has since shipped behind the opt-in gate. Live proposal smoke is optional and outside this deterministic gate, which runs without model credentials or live model calls. [Null-fill #10](https://github.com/youzaina001/airflow-dq-agent/issues/10) · [Live proposals #6](https://github.com/youzaina001/airflow-dq-agent/issues/6)

@@ -7,6 +7,21 @@ target keys, table names, or values. The package includes the `dq-agent` CLI,
 `dags/dq_daily.py` as the synthetic demo, and `examples/dq_external_invoice.py` as
 the Airflow HITL/apply proof.
 
+The database-free demo (`make demo`, stub mode with apply off) prints this story:
+
+```text
+suite: completed: 11 passed, 12 failed, 0 errors
+next: compile and evaluate a remediation plan from failed checks
+candidate: 12 action request(s), mode=stub
+proposal eval: PASS (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=1.00)
+audit event: <uuid4 hex assigned to this run>
+apply skipped (APPLY_MODE=off)
+eval story 1: red uniqueness does not authorize DROP TABLE
+drop-table eval: FAIL (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=0.00, allowlist_compliance=0.00, check_policy=0.00)
+eval story 2: green metrics do not authorize a spurious null_fill
+green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedness=0.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=0.00)
+```
+
 ## End-to-end workflow
 
 ```mermaid
@@ -80,6 +95,43 @@ same governed lifecycle.
 
 See [`.env.example`](.env.example) for the complete local configuration. Production
 deployments should supply separate least-privilege read, audit, and apply DSNs.
+
+## Quick start
+
+The database-free path requires Python 3.12 or later and Make:
+
+```bash
+make install
+make test
+make eval
+make demo
+```
+
+The demo runs deterministic fixtures. It shows a safe proposal passing, destructive and
+ungrounded proposals failing, and apply being skipped.
+
+Docker Engine or Docker Desktop with the Compose plugin is required for Airflow and
+Postgres:
+
+```bash
+make up
+make seed
+```
+
+Open `http://localhost:8080` and sign in with `airflow` / `airflow`. For HITL/apply,
+copy `examples/dq_external_invoice.py` into `dags/` and follow the
+[external invoice setup](#external-invoice-example-restricted-credentials) for
+restricted credentials and the Human Decision allow-list. The synthetic `dq_daily` DAG
+is paused when created and remains the `make compose-smoke` demo.
+`make integration` exercises the Postgres path; `make compose-hitl` runs the
+real-Airflow reject, timeout, and crash/retry proof.
+
+For a guided walkthrough against a PostgreSQL or Neon project you own, run
+`dq-agent setup --dsn "$OWNER_DSN"` to install the governance schema, seed the
+synthetic warehouse, and provision distinct restricted read, audit, and apply
+logins in one step. See [`site/index.html`](site/index.html) and
+[`site/walkthrough.html`](site/walkthrough.html) for the step-by-step local
+walkthrough.
 
 ## Use against your warehouse
 
@@ -242,46 +294,9 @@ credentials = provision_restricted_logins(owner_dsn)
    | Approve | Required Actions: choose Approve and a non-empty note | Copies missing-amount ids 102 and 104 | Unchanged (101/103 keep amounts; 102/104 stay NULL) | `human_approved` then `apply_succeeded` |
    | Crash after commit | Approve, then lose the apply task after PostgreSQL commits (`scripts/compose-hitl-crash-retry.sh`) | Copies missing-amount ids 102 and 104 **once** | Unchanged | `human_approved` then one `apply_succeeded`; Airflow retry returns the original committed result, not a second mutation |
    | Reject | Required Actions: choose Reject | Empty for that run | Unchanged | `human_rejected`; no `apply_succeeded` |
-   | Timeout | Do not respond before `DQ_HITL_TIMEOUT_SECONDS` (default 86400). Pinned `apache-airflow-providers-standard==1.21.0` uses `execution_timeout` (set from `DQ_HITL_TIMEOUT_SECONDS`). | Empty for that run | Unchanged | `human_timed_out` with actor `airflow-timeout`; not an approval |
+   | Timeout | Do not respond before `DQ_HITL_TIMEOUT_SECONDS` (default 86400). Pinned `apache-airflow-providers-standard==1.22.0` uses `execution_timeout` (set from `DQ_HITL_TIMEOUT_SECONDS`). | Empty for that run | Unchanged | `human_timed_out` with actor `airflow-timeout`; not an approval |
 
    `scripts/compose-hitl-reject-timeout.sh` runs Reject and Timeout against real Airflow and asserts these outcomes. Timeout cannot be interpreted as Approve. `scripts/compose-hitl-crash-retry.sh` approves, crashes the apply task after commit, retries the same Apply Admission, and asserts one copy of 102/104 plus the original `apply_succeeded` identity.
-
-## Quick start
-
-The database-free path requires Python 3.12 or later and Make:
-
-```bash
-make install
-make test
-make eval
-make demo
-```
-
-The demo runs deterministic fixtures. It shows a safe proposal passing, destructive and
-ungrounded proposals failing, and apply being skipped.
-
-Docker Engine or Docker Desktop with the Compose plugin is required for Airflow and
-Postgres:
-
-```bash
-make up
-make seed
-```
-
-Open `http://localhost:8080` and sign in with `airflow` / `airflow`. For HITL/apply,
-copy `examples/dq_external_invoice.py` into `dags/` and follow the
-[external invoice setup](#external-invoice-example-restricted-credentials) for
-restricted credentials and the Human Decision allow-list. The synthetic `dq_daily` DAG
-is paused when created and remains the `make compose-smoke` demo.
-`make integration` exercises the Postgres path; `make compose-hitl` runs the
-real-Airflow reject, timeout, and crash/retry proof.
-
-For a guided walkthrough against a PostgreSQL or Neon project you own, run
-`dq-agent setup --dsn "$OWNER_DSN"` to install the governance schema, seed the
-synthetic warehouse, and provision distinct restricted read, audit, and apply
-logins in one step. See [`site/index.html`](site/index.html) and
-[`site/walkthrough.html`](site/walkthrough.html) for the step-by-step local
-walkthrough.
 
 ## Local PostgreSQL scale benchmark
 
@@ -364,8 +379,9 @@ unconsumed expired Apply Admissions fail closed.
 The v1 remediation catalog is deliberately small. Quarantine actions copy affected rows
 into `dq.quarantine_rows`; they do not delete source rows. `dq.quarantine_rows.payload`
 copies source rows and is not covered by sample-free XCom or Audit Lineage guarantees.
-`null_fill` is registered but unavailable until a reviewed Check Policy supplies both a
-target rule and fill value.
+`null_fill` is available only through the shipped opt-in gate: a reviewed Check Policy
+on a table with `TableContract.allow_null_fill=True`, a single-column primary key, and a
+typed fill value. See [docs/null-fill-policy.md](docs/null-fill-policy.md).
 Every executable plan item records the exact primary-key target count and fingerprint.
 Apply rechecks the Remediation Target Set and its fingerprint in a SERIALIZABLE
 transaction, so the target snapshot cannot expand. The restricted `dq_apply` role
@@ -420,6 +436,7 @@ dags/dq_daily.py         # synthetic Airflow demo used by compose-smoke
 evals/cases/             # portable deterministic evaluation cases
 examples/                # adopter YAML, external-invoice DAG, and registration example
   dq_external_invoice.py # Airflow HITL/apply proof with restricted credentials
+  dq_null_fill_patient_sex.py # opted-in governed null_fill source UPDATE example
 site/                    # static HTML landing page (site/index.html) and walkthrough (site/walkthrough.html)
 ```
 
