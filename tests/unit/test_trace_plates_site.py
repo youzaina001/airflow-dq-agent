@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from airflow_dq_agent.contracts.models import AuditEvent
+
 REPO = Path(__file__).resolve().parents[2]
 SAMPLE = REPO / "evals/fixtures/traces/demo-stub-trace.jsonl"
 INDEX = REPO / "site/index.html"
@@ -20,14 +22,16 @@ OBSERVED_CANDIDATE_EVENT = "4ee58210d3a34aa8bdb81872160665fd"
 
 
 def _sample_events() -> list[dict[str, object]]:
-    assert SAMPLE.is_file(), f"redacted trace sample missing: {SAMPLE}"
+    assert SAMPLE.is_file(), f"trace sample missing: {SAMPLE}"
     lines = [line for line in SAMPLE.read_text(encoding="utf-8").splitlines() if line.strip()]
     return [json.loads(line) for line in lines]
 
 
-def test_redacted_trace_sample_has_observed_markers_only() -> None:
-    text = SAMPLE.read_text(encoding="utf-8") if SAMPLE.is_file() else ""
+def test_trace_sample_has_observed_markers_only() -> None:
     events = _sample_events()
+    text = SAMPLE.read_text(encoding="utf-8")
+    parsed = [AuditEvent.model_validate(event) for event in events]
+    assert [event.event_id for event in parsed] == [OBSERVED_REPORT_EVENT, OBSERVED_CANDIDATE_EVENT]
     assert [event["kind"] for event in events] == [
         "quality_report",
         "candidate_proposal",
@@ -59,6 +63,7 @@ def test_site_plates_are_drawn_labelled_and_script_free() -> None:
         labels.append(match.group(1))
     assert len(set(labels)) == len(labels), "plate labels must be distinct"
     # Facts from the observed run, present in static text without JavaScript.
+    plates_html = html[html.index("Trace sample and drawn plates") :]
     for marker in (
         "quality_report",
         "candidate_proposal",
@@ -68,10 +73,13 @@ def test_site_plates_are_drawn_labelled_and_script_free() -> None:
         "apply skipped (APPLY_MODE=off)",
         OBSERVED_RUN_ID,
     ):
-        assert marker in html, f"timeline facts missing {marker!r}"
+        assert marker in plates_html, f"timeline facts missing {marker!r}"
 
 
 def test_site_names_both_dq_daily_skip_causes() -> None:
+    dag = (REPO / "dags/dq_daily.py").read_text(encoding="utf-8")
+    assert SKIP_CAUSE_APPLY_OFF in dag
+    assert SKIP_CAUSE_NO_PLAN in dag
     html = INDEX.read_text(encoding="utf-8")
     assert SKIP_CAUSE_APPLY_OFF in html
     assert SKIP_CAUSE_NO_PLAN in html

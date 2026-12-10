@@ -30,11 +30,11 @@ drop-table eval: FAIL (schema_validity=1.00, citation_quality=1.00, groundedness
 eval story 2: green metrics do not authorize a spurious null_fill
 green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedness=0.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=0.00)</pre>
     <h2>Trace sample and drawn plates</h2>
-    <p>The plates below are drawn in code. They use no screenshots. Plate 1 draws one observed run of <code>make demo</code> in stub mode with apply off on 2026-12-10. The redacted sample is committed at <code>evals/fixtures/traces/demo-stub-trace.jsonl</code> in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/evals/fixtures/traces/demo-stub-trace.jsonl">project repository</a>. It holds the two audit events from that run, with no row samples, no connection strings, and no local paths.</p>
+    <p>The plates below are drawn in code. They use no screenshots. Plate 1 draws one observed run of <code>make demo</code> in stub mode with apply off on 2026-12-10. The sample is committed at <code>evals/fixtures/traces/demo-stub-trace.jsonl</code> in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/evals/fixtures/traces/demo-stub-trace.jsonl">project repository</a>. Nothing was removed from it. It holds the two audit events from that run, with no row samples, no connection strings, and no local paths.</p>
     <figure class="plate">
-      <svg viewBox="0 0 900 200" role="img" aria-label="Timeline plate for one observed stub demo run. A quality_report event is followed by a candidate_proposal event linked to it, then a passing proposal evaluation, then apply skipped with APPLY_MODE=off.">
+      <svg viewBox="0 0 900 200" role="img" aria-label="Timeline plate for one observed stub demo run. A quality_report event is followed by a passing proposal evaluation, then the candidate_proposal event linked to the report, then apply skipped with APPLY_MODE=off.">
         <title>Observed stub demo run, drawn as a timeline</title>
-        <desc>Two audit events on one run, in order, ending in a shadow stop. The suite completed with 11 passed, 12 failed, and 0 errors.</desc>
+        <desc>Two audit events on one run, in order, ending with apply skipped. The suite completed with 11 passed, 12 failed, and 0 errors.</desc>
         <defs><marker id="p1-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0f6e56"/></marker></defs>
         <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#1c1915">
           <rect x="10" y="45" width="200" height="80" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
@@ -42,28 +42,28 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <text x="110" y="100" text-anchor="middle" font-size="13" fill="#5c564c">event 9edb693b51f8</text>
           <text x="110" y="118" text-anchor="middle" font-size="12" fill="#5c564c">08:33:58.540095Z</text>
           <rect x="240" y="45" width="200" height="80" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
-          <text x="340" y="78" text-anchor="middle">candidate_proposal</text>
-          <text x="340" y="100" text-anchor="middle" font-size="13" fill="#5c564c">event 4ee58210d3a3</text>
-          <text x="340" y="118" text-anchor="middle" font-size="12" fill="#5c564c">08:33:58.541540Z</text>
+          <text x="340" y="78" text-anchor="middle">proposal eval PASS</text>
+          <text x="340" y="100" text-anchor="middle" font-size="13" fill="#5c564c">12 action requests</text>
+          <text x="340" y="118" text-anchor="middle" font-size="12" fill="#5c564c">mode=stub</text>
           <rect x="470" y="45" width="200" height="80" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
-          <text x="570" y="78" text-anchor="middle">proposal eval PASS</text>
-          <text x="570" y="100" text-anchor="middle" font-size="13" fill="#5c564c">12 action requests</text>
-          <text x="570" y="118" text-anchor="middle" font-size="12" fill="#5c564c">mode=stub</text>
+          <text x="570" y="78" text-anchor="middle">candidate_proposal</text>
+          <text x="570" y="100" text-anchor="middle" font-size="13" fill="#5c564c">event 4ee58210d3a3</text>
+          <text x="570" y="118" text-anchor="middle" font-size="12" fill="#5c564c">08:33:58.541540Z</text>
           <rect x="700" y="45" width="190" height="80" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
           <text x="795" y="78" text-anchor="middle">apply skipped</text>
           <text x="795" y="100" text-anchor="middle" font-size="13" fill="#5c564c">APPLY_MODE=off</text>
-          <text x="795" y="118" text-anchor="middle" font-size="12" fill="#5c564c">shadow stop</text>
+          <text x="795" y="118" text-anchor="middle" font-size="12" fill="#5c564c">no apply follows</text>
           <path d="M210,85 H232" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p1-arrow)"/>
           <path d="M440,85 H462" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p1-arrow)"/>
           <path d="M670,85 H692" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p1-arrow)"/>
           <text x="450" y="170" text-anchor="middle" font-size="14" fill="#5c564c">Suite: completed: 11 passed, 12 failed, 0 errors. One run id links both events.</text>
         </g>
       </svg>
-      <figcaption>Plate 1, timeline. Run id <code>10d68b40e1fd4d8d88260786d8f48d7f</code> links a <code>quality_report</code> event (<code>9edb693b51f840fb8bd516a6235043ba</code>) to a <code>candidate_proposal</code> event (<code>4ee58210d3a34aa8bdb81872160665fd</code>). The suite outcome was completed: 11 passed, 12 failed, 0 errors. The candidate held 12 action request(s) with mode=stub, the proposal eval passed, and the run ended with apply skipped (APPLY_MODE=off).</figcaption>
+      <figcaption>Plate 1, timeline. Run id <code>10d68b40e1fd4d8d88260786d8f48d7f</code> links a <code>quality_report</code> event (<code>9edb693b51f840fb8bd516a6235043ba</code>) to a <code>candidate_proposal</code> event (<code>4ee58210d3a34aa8bdb81872160665fd</code>). The suite outcome was completed: 11 passed, 12 failed, 0 errors. The proposal evaluated PASS with 12 action request(s) in mode=stub before the candidate_proposal event was recorded, and the run ended with apply skipped (APPLY_MODE=off).</figcaption>
     </figure>
     <figure class="plate">
-      <svg viewBox="0 0 900 310" role="img" aria-label="Approval lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes, or passes a passing executable plan to a Human Decision, then admission and apply recheck.">
-        <title>Approval lifecycle and its two skip causes</title>
+      <svg viewBox="0 0 900 310" role="img" aria-label="Human decision lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes: APPLY_MODE=off does not request human approval, and no passing executable remediation plan requires approval because the plan is blocked, evaluation failed, or it has no items. Otherwise it passes a passing executable plan to a Human Decision, then admission and apply recheck.">
+        <title>Human decision lifecycle and its two skip causes</title>
         <desc>The require_approval task in dags/dq_daily.py has two skip branches and one pass branch.</desc>
         <defs><marker id="p2-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0f6e56"/></marker></defs>
         <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#1c1915">
@@ -71,8 +71,8 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <text x="450" y="49" text-anchor="middle">require_approval gate</text>
           <rect x="10" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
           <text x="145" y="168" text-anchor="middle">Skip cause 1</text>
-          <text x="145" y="190" text-anchor="middle" font-size="13" fill="#5c564c">APPLY_MODE=off: no approval</text>
-          <text x="145" y="208" text-anchor="middle" font-size="13" fill="#5c564c">is requested</text>
+          <text x="145" y="190" text-anchor="middle" font-size="13" fill="#5c564c">APPLY_MODE=off: no human</text>
+          <text x="145" y="208" text-anchor="middle" font-size="13" fill="#5c564c">decision is requested</text>
           <rect x="315" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
           <text x="450" y="168" text-anchor="middle">Pass to Human Decision</text>
           <text x="450" y="190" text-anchor="middle" font-size="13" fill="#5c564c">Approve, Reject, or Timeout</text>
@@ -80,7 +80,7 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <rect x="620" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
           <text x="755" y="168" text-anchor="middle">Skip cause 2</text>
           <text x="755" y="190" text-anchor="middle" font-size="13" fill="#5c564c">No passing executable plan</text>
-          <text x="755" y="208" text-anchor="middle" font-size="13" fill="#5c564c">needs approval</text>
+          <text x="755" y="208" text-anchor="middle" font-size="13" fill="#5c564c">needs a human decision</text>
           <rect x="315" y="250" width="270" height="48" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
           <text x="450" y="280" text-anchor="middle">Admission, then apply recheck</text>
           <path d="M380,71 L210,127" stroke="#8a7f6d" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
@@ -89,7 +89,7 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <path d="M450,219 V242" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
         </g>
       </svg>
-      <figcaption>Plate 2, approval lifecycle. In <code>dags/dq_daily.py</code>, the <code>require_approval</code> task skips with the message APPLY_MODE=off does not request human approval when apply mode is not hitl. It also skips with the message No passing executable remediation plan requires approval when the plan is blocked, the evaluation failed, or the plan has no items. Both messages mean no Human Decision and no apply follow. Only a passing executable plan reaches Human Decision, then a time bounded Apply Admission, then apply with policy and target fingerprint rechecks.</figcaption>
+      <figcaption>Plate 2, human decision lifecycle. In <code>dags/dq_daily.py</code>, the <code>require_approval</code> task skips with the message APPLY_MODE=off does not request human approval when apply mode is not hitl. It also skips with the message No passing executable remediation plan requires approval when the plan is blocked, the evaluation failed, or the plan has no items. Both messages mean no Human Decision and no apply follow. Only a passing executable plan reaches Human Decision, then a time bounded Apply Admission, then apply with policy and target fingerprint rechecks.</figcaption>
     </figure>
     <figure class="plate">
       <svg viewBox="0 0 900 250" role="img" aria-label="Plate comparing quarantine with null_fill. Quarantine copies target rows into dq.quarantine_rows and leaves source rows unchanged. Null fill updates source rows only under an explicit opt in gate.">
