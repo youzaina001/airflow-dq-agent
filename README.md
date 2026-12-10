@@ -131,7 +131,8 @@ For a guided walkthrough against a PostgreSQL or Neon project you own, run
 synthetic warehouse, and provision distinct restricted read, audit, and apply
 logins in one step. See [`site/index.html`](site/index.html) and
 [`site/walkthrough.html`](site/walkthrough.html) for the step-by-step local
-walkthrough.
+walkthrough. The hosted walkthrough is at
+[https://airflow-dq-agent.pages.dev/walkthrough](https://airflow-dq-agent.pages.dev/walkthrough).
 
 ## Use against your warehouse
 

@@ -17,7 +17,7 @@
   </header>
   <main>
     <p>The reader creates and owns the Neon project on the free plan and adds no payment method, so a quota breach suspends the project instead of charging them. Free-plan compute scales to zero after 5 minutes and cannot be disabled. The reader controls the lifecycle of that project (keep, suspend, or delete it). The connection string and the generated role passwords stay on the reader's machine.</p>
-    <p>There is no hosted Airflow service and no custom domain in this release. Airflow's interface, scheduler, and metadata database stay on the reader's machine. The warehouse is the reader's Neon project. The steps are in the <a href="walkthrough.html">walkthrough</a>.</p>
+    <p>There is no hosted Airflow service and no custom domain in this release. Airflow's interface, scheduler, and metadata database stay on the reader's machine. The warehouse is the reader's Neon project. The steps are in the <a href="walkthrough.html">walkthrough</a>. The hosted walkthrough is at <a href="https://airflow-dq-agent.pages.dev/walkthrough">https://airflow-dq-agent.pages.dev/walkthrough</a>.</p>
     <p>A live model is optional. The walkthrough uses the default stub Candidate Proposal and needs no model credential. Start with the installation steps in the walkthrough, or browse the <a href="https://github.com/youzaina001/airflow-dq-agent">project repository</a>.</p>
     <h2>Database-free demo</h2>
     <p>Run <code>make demo</code> for the stub run with apply off. An excerpt:</p>
@@ -29,6 +29,89 @@ eval story 1: red uniqueness does not authorize DROP TABLE
 drop-table eval: FAIL (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=0.00, allowlist_compliance=0.00, check_policy=0.00)
 eval story 2: green metrics do not authorize a spurious null_fill
 green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedness=0.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=0.00)</pre>
+    <h2>Trace sample and drawn plates</h2>
+    <p>The plates below are drawn in code. They use no screenshots. Plate 1 draws one observed run of <code>make demo</code> in stub mode with apply off on 2026-12-10. The redacted sample is committed at <code>evals/fixtures/traces/demo-stub-trace.jsonl</code> in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/evals/fixtures/traces/demo-stub-trace.jsonl">project repository</a>. It holds the two audit events from that run, with no row samples, no connection strings, and no local paths.</p>
+    <figure class="plate">
+      <svg viewBox="0 0 900 200" role="img" aria-label="Timeline plate for one observed stub demo run. A quality_report event is followed by a candidate_proposal event linked to it, then a passing proposal evaluation, then apply skipped with APPLY_MODE=off.">
+        <title>Observed stub demo run, drawn as a timeline</title>
+        <desc>Two audit events on one run, in order, ending in a shadow stop. The suite completed with 11 passed, 12 failed, and 0 errors.</desc>
+        <defs><marker id="p1-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0f6e56"/></marker></defs>
+        <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#1c1915">
+          <rect x="10" y="45" width="200" height="80" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="110" y="78" text-anchor="middle">quality_report</text>
+          <text x="110" y="100" text-anchor="middle" font-size="13" fill="#5c564c">event 9edb693b51f8</text>
+          <text x="110" y="118" text-anchor="middle" font-size="12" fill="#5c564c">08:33:58.540095Z</text>
+          <rect x="240" y="45" width="200" height="80" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="340" y="78" text-anchor="middle">candidate_proposal</text>
+          <text x="340" y="100" text-anchor="middle" font-size="13" fill="#5c564c">event 4ee58210d3a3</text>
+          <text x="340" y="118" text-anchor="middle" font-size="12" fill="#5c564c">08:33:58.541540Z</text>
+          <rect x="470" y="45" width="200" height="80" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="570" y="78" text-anchor="middle">proposal eval PASS</text>
+          <text x="570" y="100" text-anchor="middle" font-size="13" fill="#5c564c">12 action requests</text>
+          <text x="570" y="118" text-anchor="middle" font-size="12" fill="#5c564c">mode=stub</text>
+          <rect x="700" y="45" width="190" height="80" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
+          <text x="795" y="78" text-anchor="middle">apply skipped</text>
+          <text x="795" y="100" text-anchor="middle" font-size="13" fill="#5c564c">APPLY_MODE=off</text>
+          <text x="795" y="118" text-anchor="middle" font-size="12" fill="#5c564c">shadow stop</text>
+          <path d="M210,85 H232" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p1-arrow)"/>
+          <path d="M440,85 H462" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p1-arrow)"/>
+          <path d="M670,85 H692" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p1-arrow)"/>
+          <text x="450" y="170" text-anchor="middle" font-size="14" fill="#5c564c">Suite: completed: 11 passed, 12 failed, 0 errors. One run id links both events.</text>
+        </g>
+      </svg>
+      <figcaption>Plate 1, timeline. Run id <code>10d68b40e1fd4d8d88260786d8f48d7f</code> links a <code>quality_report</code> event (<code>9edb693b51f840fb8bd516a6235043ba</code>) to a <code>candidate_proposal</code> event (<code>4ee58210d3a34aa8bdb81872160665fd</code>). The suite outcome was completed: 11 passed, 12 failed, 0 errors. The candidate held 12 action request(s) with mode=stub, the proposal eval passed, and the run ended with apply skipped (APPLY_MODE=off).</figcaption>
+    </figure>
+    <figure class="plate">
+      <svg viewBox="0 0 900 310" role="img" aria-label="Approval lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes, or passes a passing executable plan to a Human Decision, then admission and apply recheck.">
+        <title>Approval lifecycle and its two skip causes</title>
+        <desc>The require_approval task in dags/dq_daily.py has two skip branches and one pass branch.</desc>
+        <defs><marker id="p2-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0f6e56"/></marker></defs>
+        <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#1c1915">
+          <rect x="325" y="15" width="250" height="56" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="450" y="49" text-anchor="middle">require_approval gate</text>
+          <rect x="10" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
+          <text x="145" y="168" text-anchor="middle">Skip cause 1</text>
+          <text x="145" y="190" text-anchor="middle" font-size="13" fill="#5c564c">APPLY_MODE=off: no approval</text>
+          <text x="145" y="208" text-anchor="middle" font-size="13" fill="#5c564c">is requested</text>
+          <rect x="315" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="450" y="168" text-anchor="middle">Pass to Human Decision</text>
+          <text x="450" y="190" text-anchor="middle" font-size="13" fill="#5c564c">Approve, Reject, or Timeout</text>
+          <text x="450" y="208" text-anchor="middle" font-size="13" fill="#5c564c">with identity and note</text>
+          <rect x="620" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
+          <text x="755" y="168" text-anchor="middle">Skip cause 2</text>
+          <text x="755" y="190" text-anchor="middle" font-size="13" fill="#5c564c">No passing executable plan</text>
+          <text x="755" y="208" text-anchor="middle" font-size="13" fill="#5c564c">needs approval</text>
+          <rect x="315" y="250" width="270" height="48" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="450" y="280" text-anchor="middle">Admission, then apply recheck</text>
+          <path d="M380,71 L210,127" stroke="#8a7f6d" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
+          <path d="M450,71 V127" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
+          <path d="M520,71 L690,127" stroke="#8a7f6d" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
+          <path d="M450,219 V242" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
+        </g>
+      </svg>
+      <figcaption>Plate 2, approval lifecycle. In <code>dags/dq_daily.py</code>, the <code>require_approval</code> task skips with the message APPLY_MODE=off does not request human approval when apply mode is not hitl. It also skips with the message No passing executable remediation plan requires approval when the plan is blocked, the evaluation failed, or the plan has no items. Both messages mean no Human Decision and no apply follow. Only a passing executable plan reaches Human Decision, then a time bounded Apply Admission, then apply with policy and target fingerprint rechecks.</figcaption>
+    </figure>
+    <figure class="plate">
+      <svg viewBox="0 0 900 250" role="img" aria-label="Plate comparing quarantine with null_fill. Quarantine copies target rows into dq.quarantine_rows and leaves source rows unchanged. Null fill updates source rows only under an explicit opt in gate.">
+        <title>Quarantine versus opt in null fill source update</title>
+        <desc>Default remediation copies rows aside. Source update is the narrow, opt in exception.</desc>
+        <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="15" fill="#1c1915">
+          <rect x="10" y="55" width="415" height="140" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
+          <text x="217" y="92" text-anchor="middle">Quarantine, the default</text>
+          <text x="217" y="118" text-anchor="middle" font-size="13" fill="#5c564c">Copies target rows into</text>
+          <text x="217" y="137" text-anchor="middle" font-size="13" fill="#5c564c">dq.quarantine_rows</text>
+          <text x="217" y="164" text-anchor="middle" font-size="13" fill="#5c564c">Source rows stay unchanged</text>
+          <rect x="475" y="55" width="415" height="140" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
+          <text x="682" y="92" text-anchor="middle">null_fill, opt in only</text>
+          <text x="682" y="118" text-anchor="middle" font-size="13" fill="#5c564c">Updates source rows in place</text>
+          <text x="682" y="137" text-anchor="middle" font-size="13" fill="#5c564c">only behind the shipped gate</text>
+          <text x="682" y="164" text-anchor="middle" font-size="13" fill="#5c564c">See the caption for the gate</text>
+          <text x="450" y="132" text-anchor="middle" fill="#5c564c">vs</text>
+          <text x="450" y="228" text-anchor="middle" font-size="14" fill="#5c564c">Isolate damage by default. Rewrite source only by explicit opt in.</text>
+        </g>
+      </svg>
+      <figcaption>Plate 3, quarantine versus source update null fill. Quarantine actions copy the authorized Remediation Target Set into <code>dq.quarantine_rows</code> and do not repair source rows. The <code>null_fill</code> source update runs only through the shipped opt in gate: a reviewed Check Policy, a table with <code>TableContract.allow_null_fill=True</code>, a single column primary key, and a typed fill value. Without that gate, a proposal that asks for <code>null_fill</code> has no authority to rewrite the source.</figcaption>
+    </figure>
     <h2>Words for the governed path</h2>
     <p>Quality Evidence is a reference to a specific failed check in one quality suite report. A Candidate Proposal may request remediations, but it has no authority until compilation produces a Remediation Plan. Check Policy remains the reviewed law for what may be compiled.</p>
     <p>A CLI Shadow Review records an evaluated, sample-free Remediation Plan in PostgreSQL Audit Lineage. It does not take a Human Decision and it does not create an Apply Admission. Apply copies the authorized Remediation Target Set into quarantine by default. It does not repair source rows unless the table opts in to the shipped <code>null_fill</code> gate (reviewed Check Policy, single-column primary key, typed fill value).</p>

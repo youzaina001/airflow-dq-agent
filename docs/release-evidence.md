@@ -45,3 +45,7 @@ The downloaded `coverage.json` reproduced 573/658 with branch collection enabled
 ### Release claims
 
 `LLM_MODE=stub` and `APPLY_MODE=off` remain the defaults. Shadow Review persists minimized Audit Lineage and stops before Human Decision and Apply Admission. Governed `quarantine_nulls` copies authorized rows into quarantine and leaves the source intact. The separate `null_fill` source repair policy was pending #10 at that pinned candidate; it has since shipped behind the opt-in gate. Live proposal smoke is optional and outside this deterministic gate, which runs without model credentials or live model calls. [Null-fill #10](https://github.com/youzaina001/airflow-dq-agent/issues/10) · [Live proposals #6](https://github.com/youzaina001/airflow-dq-agent/issues/6)
+
+## Hosted site receipt
+
+Hosted walkthrough verified live 2026-12-10: https://airflow-dq-agent.pages.dev/walkthrough returned HTTP 200, and its page title matches the title in `site/walkthrough.html` on master at `f6efc68`.

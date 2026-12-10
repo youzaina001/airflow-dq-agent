@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SAMPLE = REPO / "evals/fixtures/traces/demo-stub-trace.jsonl"
+INDEX = REPO / "site/index.html"
+README = REPO / "README.md"
+EVIDENCE = REPO / "docs/release-evidence.md"
+
+HOSTED_WALKTHROUGH = "https://airflow-dq-agent.pages.dev/walkthrough"
+SKIP_CAUSE_APPLY_OFF = "APPLY_MODE=off does not request human approval"
+SKIP_CAUSE_NO_PLAN = "No passing executable remediation plan requires approval"
+
+OBSERVED_RUN_ID = "10d68b40e1fd4d8d88260786d8f48d7f"
+OBSERVED_REPORT_EVENT = "9edb693b51f840fb8bd516a6235043ba"
+OBSERVED_CANDIDATE_EVENT = "4ee58210d3a34aa8bdb81872160665fd"
+
+
+def _sample_events() -> list[dict[str, object]]:
+    assert SAMPLE.is_file(), f"redacted trace sample missing: {SAMPLE}"
+    lines = [line for line in SAMPLE.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in lines]
+
+
+def test_redacted_trace_sample_has_observed_markers_only() -> None:
+    text = SAMPLE.read_text(encoding="utf-8") if SAMPLE.is_file() else ""
+    events = _sample_events()
+    assert [event["kind"] for event in events] == [
+        "quality_report",
+        "candidate_proposal",
+    ]
+    assert all(event["quality_run_id"] == OBSERVED_RUN_ID for event in events)
+    assert events[0]["event_id"] == OBSERVED_REPORT_EVENT
+    assert events[1]["event_id"] == OBSERVED_CANDIDATE_EVENT
+    assert events[1]["predecessor_ids"] == [OBSERVED_REPORT_EVENT]
+    assert events[0]["predecessor_ids"] == []
+    assert events[0]["proposal_id"] is None
+    assert events[1]["proposal_id"]
+    assert str(events[0]["occurred_at"]).startswith("2026-12-10T08:33:58")
+    assert str(events[1]["occurred_at"]).startswith("2026-12-10T08:33:58")
+    for forbidden in ("/home/", "/tmp/", "postgresql://", "password", "secret"):
+        assert forbidden not in text.lower(), f"sample leaks {forbidden!r}"
+
+
+def test_site_plates_are_drawn_labelled_and_script_free() -> None:
+    html = INDEX.read_text(encoding="utf-8")
+    assert "<script" not in html.lower()
+    assert "<img" not in html.lower()
+    plates = re.findall(r"<svg\b[^>]*>", html)
+    assert len(plates) >= 3, "expected at least three drawn plates"
+    labels = []
+    for plate in plates:
+        match = re.search(r'aria-label="([^"]+)"', plate)
+        assert match is not None and match.group(1).strip(), f"plate lacks label: {plate}"
+        assert 'role="img"' in plate
+        labels.append(match.group(1))
+    assert len(set(labels)) == len(labels), "plate labels must be distinct"
+    # Facts from the observed run, present in static text without JavaScript.
+    for marker in (
+        "quality_report",
+        "candidate_proposal",
+        "11 passed, 12 failed, 0 errors",
+        "12 action request(s)",
+        "mode=stub",
+        "apply skipped (APPLY_MODE=off)",
+        OBSERVED_RUN_ID,
+    ):
+        assert marker in html, f"timeline facts missing {marker!r}"
+
+
+def test_site_names_both_dq_daily_skip_causes() -> None:
+    html = INDEX.read_text(encoding="utf-8")
+    assert SKIP_CAUSE_APPLY_OFF in html
+    assert SKIP_CAUSE_NO_PLAN in html
+
+
+def test_hosted_walkthrough_url_published_and_receipted() -> None:
+    assert HOSTED_WALKTHROUGH in README.read_text(encoding="utf-8")
+    assert HOSTED_WALKTHROUGH in INDEX.read_text(encoding="utf-8")
+    evidence = EVIDENCE.read_text(encoding="utf-8")
+    assert HOSTED_WALKTHROUGH in evidence
+    assert "verified live 2026-12-10" in evidence
