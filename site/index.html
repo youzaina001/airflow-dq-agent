@@ -62,7 +62,7 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
       <figcaption>Plate 1, timeline. Run id <code>10d68b40e1fd4d8d88260786d8f48d7f</code> links a <code>quality_report</code> event (<code>9edb693b51f840fb8bd516a6235043ba</code>) to a <code>candidate_proposal</code> event (<code>4ee58210d3a34aa8bdb81872160665fd</code>). The suite outcome was completed: 11 passed, 12 failed, 0 errors. The proposal evaluated PASS with 12 action request(s) in mode=stub before the candidate_proposal event was recorded, and the run ended with apply skipped (APPLY_MODE=off).</figcaption>
     </figure>
     <figure class="plate">
-      <svg viewBox="0 0 900 310" role="img" aria-label="Human decision lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes: APPLY_MODE=off does not request human approval, and no passing executable remediation plan requires approval because the plan is blocked, evaluation failed, or it has no items. Otherwise it passes a passing executable plan to a Human Decision, then admission and apply recheck.">
+      <svg viewBox="0 0 900 310" role="img" aria-label="Human decision lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes: APPLY_MODE=off does not request human approval, and no passing executable remediation plan requires approval because the plan is blocked, evaluation failed, or it has no items. Otherwise it passes a passing executable plan to a Human Decision. Approve continues to admission and apply recheck, while Reject and non-human Timeout skip admission.">
         <title>Human decision lifecycle and its two skip causes</title>
         <desc>The require_approval task in dags/dq_daily.py has two skip branches and one pass branch.</desc>
         <defs><marker id="p2-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#0f6e56"/></marker></defs>
@@ -75,8 +75,8 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <text x="145" y="208" text-anchor="middle" font-size="13" fill="#5c564c">decision is requested</text>
           <rect x="315" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#0f6e56" stroke-width="2"/>
           <text x="450" y="168" text-anchor="middle">Pass to Human Decision</text>
-          <text x="450" y="190" text-anchor="middle" font-size="13" fill="#5c564c">Approve, Reject, or Timeout</text>
-          <text x="450" y="208" text-anchor="middle" font-size="13" fill="#5c564c">with identity and note</text>
+          <text x="450" y="190" text-anchor="middle" font-size="13" fill="#5c564c">Approve continues to admission</text>
+          <text x="450" y="208" text-anchor="middle" font-size="13" fill="#5c564c">Reject or Timeout skips it</text>
           <rect x="620" y="135" width="270" height="84" rx="10" fill="#fffdf8" stroke="#8a7f6d" stroke-width="2"/>
           <text x="755" y="168" text-anchor="middle">Skip cause 2</text>
           <text x="755" y="190" text-anchor="middle" font-size="13" fill="#5c564c">No passing executable plan</text>
@@ -89,7 +89,7 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <path d="M450,219 V242" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
         </g>
       </svg>
-      <figcaption>Plate 2, human decision lifecycle. In <code>dags/dq_daily.py</code>, the <code>require_approval</code> task skips with the message APPLY_MODE=off does not request human approval when apply mode is not hitl. It also skips with the message No passing executable remediation plan requires approval when the plan is blocked, the evaluation failed, or the plan has no items. Both messages mean no Human Decision and no apply follow. Only a passing executable plan reaches Human Decision, then a time bounded Apply Admission, then apply with policy and target fingerprint rechecks.</figcaption>
+      <figcaption>Plate 2, human decision lifecycle. In <code>dags/dq_daily.py</code>, the <code>require_approval</code> task skips with the message APPLY_MODE=off does not request human approval when apply mode is not hitl. It also skips with the message No passing executable remediation plan requires approval when the plan is blocked, the evaluation failed, or the plan has no items. Both messages mean no Human Decision and no apply follow. Only a passing executable plan reaches Human Decision. Approve, an attributable decision with identity and note, continues to a time bounded Apply Admission and then apply with policy and target fingerprint rechecks. Reject skips admission, and Timeout is the non-human outcome (actor airflow-timeout, no note) that also skips admission.</figcaption>
     </figure>
     <figure class="plate">
       <svg viewBox="0 0 900 250" role="img" aria-label="Plate comparing quarantine with null_fill. Quarantine copies target rows into dq.quarantine_rows and leaves source rows unchanged. Null fill updates source rows only under an explicit opt in gate.">

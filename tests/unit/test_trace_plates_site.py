@@ -83,6 +83,8 @@ def test_site_names_both_dq_daily_skip_causes() -> None:
     html = INDEX.read_text(encoding="utf-8")
     assert SKIP_CAUSE_APPLY_OFF in html
     assert SKIP_CAUSE_NO_PLAN in html
+    assert "Reject or Timeout skips it" in html
+    assert "airflow-timeout" in html
 
 
 def test_hosted_walkthrough_url_published_and_receipted() -> None:
