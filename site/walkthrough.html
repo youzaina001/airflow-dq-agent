@@ -3,20 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Walkthrough — governed data quality</title>
+  <title>Airflow data quality | Local walkthrough</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header>
     <nav>
-      <a href="index.html">Landing</a>
-      <a href="walkthrough.html" aria-current="page">Walkthrough</a>
+      <a href="index.html">Evidence</a>
+      <a href="walkthrough.html" aria-current="page">Setup</a>
+      <a href="https://youzaina.fr/#run-airflow">Portfolio ↗</a>
     </nav>
-    <h1>Walkthrough</h1>
-    <p class="lede">The reader creates a Neon project, runs one local setup command, then tries CLI Shadow Review and local Airflow. Nothing on this page is a connection string or a role password.</p>
+    <h1>Run the checks locally</h1>
+    <p class="lede"><a href="index.html#trace">Read the saved trace</a> without installing anything. It shows a report and a proposal with remediation disabled.</p>
   </header>
   <main>
-    <h2>Before you start: install the local CLI</h2>
+    <div class="note">
+      <strong>Looking for invoices 102 and 104?</strong>
+      <p><a href="#invoice">Jump to the separate approval example</a>. Steps 1 to 6 set up the synthetic daily workflow with a Neon project you own. It records audit evidence and leaves the warehouse data unchanged during review.</p>
+    </div>
+    <h2>Install the local CLI</h2>
     <p>Use a Bash terminal on Linux, macOS, or WSL, with Git and Python 3.12 installed. The Airflow section also needs Docker Engine or Docker Desktop running, with Docker Compose v2. Start from the <a href="https://github.com/youzaina001/airflow-dq-agent">project repository</a>:</p>
     <pre>git clone --branch master https://github.com/youzaina001/airflow-dq-agent.git
 cd airflow-dq-agent
@@ -27,8 +32,8 @@ dq-agent --help</pre>
     <p>Run the remaining commands from this directory in the same terminal. A live model is optional: the walkthrough uses <code>LLM_MODE=stub</code>, the default, and needs no model credential.</p>
 
     <h2>1. Create the project you own</h2>
-    <p>The reader creates and owns the Neon project on the free plan and adds no payment method, so a quota breach suspends the project instead of charging them. Free-plan compute scales to zero after 5 minutes and cannot be disabled. The reader controls the lifecycle of that project (keep, suspend, or delete it).</p>
-    <p>Keep the owner connection string on the reader's machine. Do not send it to this site, and do not add a payment method to keep the project from being suspended.</p>
+    <p>Create a separate Neon project for synthetic data. Check your plan and quotas first. You control its lifecycle. The steps below seed data and replace the demo logins, so use a disposable project.</p>
+    <p>Keep the owner connection string on your machine. Never paste it into a public page.</p>
 
     <h2>2. Run setup</h2>
     <p><code>setup</code> is a local command. It requires <code>--dsn</code> and the owner connection string. It does not fall back to the process warehouse setting. It does not call a Neon API.</p>
@@ -66,7 +71,7 @@ export TRACE_POSTGRES=true LLM_MODE=stub APPLY_MODE=off
 unset REGISTRY_PATH
 dq-agent shadow</pre>
     <p><code>TRACE_POSTGRES=true</code> writes the review to PostgreSQL. Running <code>dq-agent shadow</code> with no registry argument loads the demo catalog for this process. In a fresh clone, leave <code>REGISTRY_PATH</code> unset; if reusing a checkout, remove any adopter registry setting from your local configuration before following this synthetic demo. The known seeded quality defects produce exit 1 and a review; exit 2 means setup or check execution is incomplete.</p>
-    <p>That review records PostgreSQL Audit Lineage through the audit login. It is an evaluated, sample-free Remediation Plan review. Quality Evidence from the failed checks is what a Remediation Plan may use. Check Policy remains the reviewed law for what may be compiled. The review does not take a Human Decision and does not create an Apply Admission.</p>
+    <p>That review records PostgreSQL Audit Lineage through the audit login. It is an evaluated, sample-free Remediation Plan review. Quality Evidence from the failed checks is what a Remediation Plan may use. The check policy restricts which actions the compiler can accept. The review does not take a Human Decision and does not create an Apply Admission.</p>
     <p>A JSONL-only trace is a local demonstration, not a completed PostgreSQL Shadow Review. Leaving PostgreSQL tracing off (<code>TRACE_POSTGRES=false</code>) is that JSONL-only case.</p>
 
     <h2>6. Local Airflow for the synthetic daily demo</h2>
@@ -88,16 +93,17 @@ docker compose ps</pre>
     <pre>docker compose up -d --force-recreate airflow-apiserver airflow-scheduler airflow-dag-processor airflow-triggerer</pre>
     <p>When finished, <code>docker compose stop</code> stops the local services while keeping their data. This release includes no hosted Airflow service and no custom domain.</p>
 
-    <h2>7. Human Decision and apply</h2>
-    <p>Human Decision and apply stay on the existing <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">external-invoice example</a>, <code>examples/dq_external_invoice.py</code>; its setup is documented in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/README.md">repository README</a>. Do not turn the synthetic daily demo into that journey by swapping its catalog. <code>setup</code> does not prepare that example: it does not seed the external-invoice table and it does not load that catalog.</p>
-    <p>Apply copies the authorized Remediation Target Set into quarantine by default. It does not repair source rows unless the table opts in to the shipped <code>null_fill</code> gate. An Apply Admission is the durable authorization to execute one evaluated Remediation Plan after its whole-plan Human Decision. Check Policy remains the reviewed law for what may be compiled.</p>
+    <h2 id="invoice">7. Human Decision and apply</h2>
+    <p>Human Decision and apply stay on the existing <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">external-invoice example</a>, <code>examples/dq_external_invoice.py</code>; its setup is documented in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/README.md#external-invoice-example-restricted-credentials">repository README</a>. Do not turn the synthetic daily demo into that journey by swapping its catalog. <code>setup</code> does not prepare that example: it does not seed the external-invoice table and it does not load that catalog.</p>
+    <p>Apply copies the authorized Remediation Target Set into quarantine by default. It does not repair source rows unless the table opts in to the shipped <code>null_fill</code> gate. An Apply Admission is the durable authorization to execute one evaluated Remediation Plan after its whole-plan Human Decision. The check policy restricts which actions the compiler can accept.</p>
 
     <div class="note">
       <p>Cloudflare Pages publishes this site from the <code>site</code> directory on <code>master</code>. See the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/docs/adr/0004-select-neon-and-cloudflare-pages.md">hosting decision</a> for site and database ownership.</p>
     </div>
   </main>
   <footer>
-    <p><a href="index.html">Back to the landing page</a>. Static HTML on the existing <code>master</code> branch. No branch rename.</p>
+    <a href="index.html#trace">Read the saved trace</a>
+    <a href="https://youzaina.fr/#run-airflow">Back to the portfolio example</a>
   </footer>
 </body>
 </html>

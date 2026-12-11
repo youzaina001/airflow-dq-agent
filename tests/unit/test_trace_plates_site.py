@@ -63,7 +63,7 @@ def test_site_plates_are_drawn_labelled_and_script_free() -> None:
         labels.append(match.group(1))
     assert len(set(labels)) == len(labels), "plate labels must be distinct"
     # Facts from the observed run, present in static text without JavaScript.
-    plates_html = html[html.index("Trace sample and drawn plates") :]
+    plates_html = html[html.index('id="trace"') :]
     for marker in (
         "quality_report",
         "candidate_proposal",
@@ -93,3 +93,15 @@ def test_hosted_walkthrough_url_published_and_receipted() -> None:
     evidence = EVIDENCE.read_text(encoding="utf-8")
     assert HOSTED_WALKTHROUGH in evidence
     assert "verified live 2026-12-10" in evidence
+
+
+def test_saved_trace_and_separate_invoice_example_are_reachable_before_setup() -> None:
+    landing = INDEX.read_text(encoding="utf-8")
+    guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
+    assert landing.count('id="trace"') == 1
+    assert 'href="index.html#trace"' in guide.split("<pre>", 1)[0]
+    for page in (landing, guide):
+        assert 'href="https://youzaina.fr/#run-airflow"' in page
+        assert "102" in page and "104" in page
+    assert "CLI output" in landing and "two audit events" in landing
+    assert "ordered primary keys" in landing
