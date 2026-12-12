@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from pathlib import Path
@@ -125,3 +126,17 @@ def test_same_count_scenario_points_to_the_restricted_postgres_test() -> None:
     assert 'href="#invoice"' in landing.split('id="trace"', 1)[0]
     assert "apply_failed" in landing
     assert "same_count" in guide
+
+
+def test_documented_invoice_cases_require_postgres() -> None:
+    from tests.integration import test_restricted_airflow_quarantine as quarantine
+
+    selected = {
+        name: inspect.signature(test).parameters
+        for name, test in vars(quarantine).items()
+        if name.startswith("test_") and ("approved_external" in name or "same_count" in name)
+    }
+    assert len(selected) == 2
+    for name, fixtures in selected.items():
+        assert "required_warehouse_dsn" in fixtures, name
+        assert "warehouse_dsn" not in fixtures, name

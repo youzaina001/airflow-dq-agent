@@ -295,14 +295,14 @@ def _approve_external_plan(
 
 @pytest.mark.integration
 def test_approved_external_invoice_quarantine_copies_authorized_keys(
-    warehouse_dsn: str,
+    required_warehouse_dsn: str,
     monkeypatch: pytest.MonkeyPatch,
     only_external_invoice: None,
 ) -> None:
     from airflow_dq_agent.adoption import EXTERNAL_INVOICE_CHECK_ID, MISSING_INVOICE_IDS
 
-    credentials = _seed_restricted_example(warehouse_dsn)
-    owner = make_engine(warehouse_dsn)
+    credentials = _seed_restricted_example(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
     read = make_engine(credentials.read_dsn)
     apply = make_engine(credentials.apply_dsn)
     with read.connect() as connection:
@@ -327,7 +327,7 @@ def test_approved_external_invoice_quarantine_copies_authorized_keys(
     )
 
     module, tasks, report_payload, evaluated_payload = _evaluate_example(
-        monkeypatch, warehouse_dsn, credentials
+        monkeypatch, required_warehouse_dsn, credentials
     )
     assert module.settings.llm_mode == "stub"
     assert module.settings.openai_api_key is None
