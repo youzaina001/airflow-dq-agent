@@ -414,8 +414,7 @@ def test_same_count_different_invoice_ids_blocks_approved_copy(
             == 0
         )
         kinds = _trace_kinds(connection, report_payload["run_id"])
-    assert "human_approved" in kinds
-    assert "apply_failed" in kinds
+    assert kinds.index("human_approved") < kinds.index("apply_failed")
     assert "apply_succeeded" not in kinds
 
 

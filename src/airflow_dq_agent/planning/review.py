@@ -106,19 +106,22 @@ def build_approval_review(
 
 def render_approval_review_body(review: ApprovalReview) -> str:
     """Render the review as Airflow HITL body text with no row samples."""
-    if not review.evaluation_passed:
-        decision = "No approval requested. The plan failed evaluation."
-    elif not review.items:
-        decision = "No approval requested. The plan has no executable items."
-    else:
+    needs_decision = review.evaluation_passed and bool(review.items)
+    if needs_decision:
         decision = "Approve the whole plan or reject it. A note is required."
+    elif not review.evaluation_passed:
+        decision = "No Human Decision requested. The plan failed evaluation."
+    else:
+        decision = "No Human Decision requested. The plan has no executable items."
     lines = [
         decision,
         f"Evaluation: {'passed' if review.evaluation_passed else 'failed'}",
-        f"Apply Admission TTL: {review.admission_ttl_hours:g} hours after the Human Decision.",
-        "",
-        "Executable items:",
     ]
+    if needs_decision:
+        lines.append(
+            f"Apply Admission TTL: {review.admission_ttl_hours:g} hours after the Human Decision."
+        )
+    lines.extend(["", "Executable items:"])
     if not review.items:
         lines.append("- none")
     for item in review.items:
@@ -148,9 +151,10 @@ def render_approval_review_body(review: ApprovalReview) -> str:
                 "Other field values can change without changing which keys match.",
             ]
         )
+    if needs_decision:
+        lines.append(review.expiry_guidance)
     lines.extend(
         [
-            review.expiry_guidance,
             "",
             f"Remediation Plan {review.plan_id}",
             f"Plan fingerprint: {review.plan_fingerprint}",

@@ -345,24 +345,33 @@ def test_approval_review_body_renders_the_canonical_payload() -> None:
     assert "mutates=yes" in body
     assert "reversible=yes" in body
     assert "Evaluation: passed" in body
-    assert "Apply Admission TTL: 24 hours" in body
+    assert review.expiry_guidance in body
     assert "Approve the whole plan or reject it. A note is required." in body
     assert "sample_failures" not in body
     assert '"order_id": 9001' not in body
     assert "SHIPPPED" not in body
 
 
-def test_failed_or_empty_plan_does_not_prompt_for_approval() -> None:
+@pytest.mark.parametrize(
+    ("updates", "reason"),
+    [
+        ({"evaluation_passed": False}, "The plan failed evaluation."),
+        ({"items": []}, "The plan has no executable items."),
+    ],
+)
+def test_failed_or_empty_plan_does_not_prompt_for_approval(
+    updates: dict[str, object], reason: str
+) -> None:
     plan, evaluation = _evaluated_plan()
-    review = build_approval_review(plan, evaluation)
-    for blocked in (
-        review.model_copy(update={"evaluation_passed": False}),
-        review.model_copy(update={"items": ()}),
-    ):
-        body = render_approval_review_body(blocked)
-        assert "No approval requested" in body
-        assert "Approve the whole plan" not in body
-        assert blocked.plan_fingerprint in body
+    blocked = build_approval_review(plan, evaluation).model_copy(update=updates)
+    body = render_approval_review_body(blocked)
+
+    assert body.startswith(f"No Human Decision requested. {reason}\n")
+    assert "Approve the whole plan" not in body
+    assert "Apply Admission TTL:" not in body
+    assert "request a new Human Decision" not in body
+    assert f"\n\nRemediation Plan {blocked.plan_id}\n" in body
+    assert blocked.plan_fingerprint in body
 
 
 def test_approval_review_fingerprint_changes_when_reversible_flips(

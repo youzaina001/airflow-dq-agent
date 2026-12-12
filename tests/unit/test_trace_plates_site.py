@@ -95,6 +95,15 @@ def test_hosted_walkthrough_url_published_and_receipted() -> None:
     assert "verified live 2026-12-10" in evidence
 
 
+def test_walkthrough_explains_neon_cost_limits_before_setup() -> None:
+    guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
+    before_setup = guide.split("dq-agent setup --dsn", 1)[0]
+    assert "free plan" in before_setup
+    assert "do not add a payment method" in before_setup
+    assert "monthly compute quota" in before_setup
+    assert "suspends compute without charging you" in before_setup
+
+
 def test_saved_trace_and_separate_invoice_example_are_reachable_before_setup() -> None:
     landing = INDEX.read_text(encoding="utf-8")
     guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
