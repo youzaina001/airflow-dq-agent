@@ -1,13 +1,26 @@
-# Governed Airflow DQ Agent
+# Airflow data quality agent
 
-A data-quality remediation workflow for Apache Airflow 3. Deterministic checks identify
-failures; a stub, replay, or optional live LLM proposes allow-listed action IDs; and
-deterministic policy decides what may run. The model never supplies executable SQL,
-target keys, table names, or values. The package includes the `dq-agent` CLI,
-`dags/dq_daily.py` as the synthetic demo, and `examples/dq_external_invoice.py` as
-the Airflow HITL/apply proof.
+Two synthetic invoices have no amount. Should a failed check change the warehouse?
+In the [external invoice example](#external-invoice-example-restricted-credentials), Airflow waits for a human decision.
+After approval, PostgreSQL rechecks the policy and the ordered primary keys before copying
+invoices **102 and 104** into quarantine. Both source amounts remain null.
 
-The database-free demo (`make demo`, stub mode with apply off) prints this story:
+[Try the illustration](https://youzaina.fr/#run-airflow) · [Inspect a saved trace](https://airflow-dq-agent.pages.dev/#trace) · [Run locally](#quick-start) · [Check crash recovery](scripts/compose-hitl-crash-retry.sh)
+
+Polars checks run before a proposal. A stub, replay or optional model can name allowed actions
+and cite evidence. Reviewed code supplies executable SQL, rules and targets. Only an approved,
+evaluated plan with a valid admission can apply a change. The default shadow path still
+writes audit events.
+
+## What the saved run proves
+
+The [two saved events](evals/fixtures/traces/demo-stub-trace.jsonl) connect a quality report
+to its candidate proposal. This separate database-free demo uses a stub with apply off.
+Its check counts and scores come from the CLI output below. For an actual quarantine and
+retry, see the [Airflow verification steps](#runtime-verification).
+
+<details>
+<summary>Show the database-free demo output</summary>
 
 ```text
 suite: completed: 11 passed, 12 failed, 0 errors
@@ -21,6 +34,8 @@ drop-table eval: FAIL (schema_validity=1.00, citation_quality=1.00, groundedness
 eval story 2: green metrics do not authorize a spurious null_fill
 green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedness=0.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=0.00)
 ```
+
+</details>
 
 ## End-to-end workflow
 
@@ -53,7 +68,7 @@ flowchart TD
 ```
 
 The safe defaults are `LLM_MODE=stub` and `APPLY_MODE=off`: no live model call, no
-Human Decision request, and no mutation. A Candidate Proposal is untrusted input. It becomes
+Human Decision request, and no remediation. The audit trail still records the run. A Candidate Proposal is untrusted input. It becomes
 an executable Remediation Plan only when it covers the failed checks and every requested
 action is allowed by the corresponding check policy.
 
@@ -85,7 +100,7 @@ same governed lifecycle.
 
 ## Modes
 
-| Setting | Behavior | Can mutate? |
+| Setting | Behavior | Can apply remediation? |
 | --- | --- | --- |
 | `LLM_MODE=stub` | Deterministic policy mapper; local and CI default | No |
 | `LLM_MODE=replay` | Revalidates a recorded proposal | No |
@@ -98,13 +113,16 @@ deployments should supply separate least-privilege read, audit, and apply DSNs.
 
 ## Quick start
 
-The database-free path requires Python 3.12 or later and Make:
+From a clone, use Python 3.12 or later and Make. The following path installs the CLI
+in a virtual environment and runs the database-free demo. The alternative `make install`
+also configures this clone to use the repository’s Git hooks.
 
 ```bash
-make install
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+make demo
 make test
 make eval
-make demo
 ```
 
 The demo runs deterministic fixtures. It shows a safe proposal passing, destructive and
@@ -257,6 +275,23 @@ calls. Approval copies the authorized Remediation Target Set into
 `dq.quarantine_rows`. Source rows remain unchanged; success is a quarantine copy, not
 source repair.
 
+### Can two different invoices use the same approval?
+
+| Missing amounts when apply starts | Rows copied | Result |
+| --- | ---: | --- |
+| 102 and 104, as approved | 2 | The quarantine contains both IDs. Source amounts stay null. |
+| 102 and 103 after another writer corrects 104 and clears 103 | 0 | The ordered keys changed. The audit records `human_approved` and then `apply_failed`. |
+
+The check still finds two missing amounts in both cases. The agent compares the ordered keys and count in the same transaction as the copy. A changed value that leaves those keys unchanged can still pass this comparison. After a change of keys, rebuild the plan and request a new decision.
+
+The [PostgreSQL test](tests/integration/test_restricted_airflow_quarantine.py) calls the example's task functions with restricted database logins and a stub proposer. It needs a disposable PostgreSQL instance and does not start an Airflow scheduler. With the development dependencies and Docker available, run both cases from the repository root.
+
+```bash
+TEST_WAREHOUSE_DSN= .venv/bin/python -m pytest -q tests/integration/test_restricted_airflow_quarantine.py -k 'approved_external or same_count'
+```
+
+### Run the external example
+
 1. Install as above (`pip install -e ".[dev]"` from a checkout).
 2. Apply the packaged governance schema (dq traces, quarantine table, capability roles)
    and seed the example table. YAML equivalent: `examples/my_warehouse.yaml`.
@@ -385,8 +420,9 @@ on a table with `TableContract.allow_null_fill=True`, a single-column primary ke
 typed fill value. See [docs/null-fill-policy.md](docs/null-fill-policy.md).
 Every executable plan item records the exact primary-key target count and fingerprint.
 Apply rechecks the Remediation Target Set and its fingerprint in a SERIALIZABLE
-transaction, so the target snapshot cannot expand. The restricted `dq_apply` role
-cannot use `FOR SHARE` or `FOR UPDATE` on source rows. Target drift, policy drift,
+transaction. The fingerprint covers the ordered primary keys and their count. A change to a
+non-key value can leave the matching key set intact. The restricted `dq_apply` role
+cannot use `FOR SHARE` or `FOR UPDATE` on source rows. A changed key set, a changed policy,
 or an unconsumed expired Apply Admission aborts the operation.
 
 After PostgreSQL commits, retrying the same Apply Admission returns the original
@@ -397,7 +433,7 @@ mutation or a different plan or report.
 Audit lineage uses `quality_run_id` as its root and immutable IDs for the report,
 candidate, plan, evaluation, decision, admission, and apply result. Postgres is required
 for HITL audit writes; JSONL is supplementary. Durable payloads contain IDs,
-fingerprints, counts, and sanitized reasons—not prompts or row samples.
+fingerprints, counts, and sanitized reasons. They exclude prompts and row samples.
 
 ### Privacy boundaries
 
@@ -409,7 +445,7 @@ channels persist data, and none carries row samples or model-authored narrative:
 
 | Channel | Written by | Contents |
 | --- | --- | --- |
-| Airflow XCom | `run_suite_task` via `sample_free_report`; `propose_task` via `safe_proposal_for_xcom` | Allow-listed report fields and bounded proposal authority identifiers—never `sample_failures`, sampled values, unknown fields, or model-authored text |
+| Airflow XCom | `run_suite_task` via `sample_free_report`; `propose_task` via `safe_proposal_for_xcom` | Allow-listed report fields and bounded proposal authority identifiers. The payload excludes `sample_failures`, sampled values, unknown fields, or model-authored text |
 | JSONL traces | `JsonlAuditSink` | Minimized `AuditEvent` lineage bodies (IDs, fingerprints, counts, reasons) |
 | Postgres audit | `PostgresAuditSink` | The same `AuditEvent` bodies plus per-check `dq.check_runs` rows with counts only |
 
@@ -470,4 +506,4 @@ A skipped PostgreSQL or Airflow run is not a successful runtime proof.
 
 For an opt-in live-model smoke test, use sanitized seeded data with `LLM_MODE=live` and
 `APPLY_MODE=off`. The run may propose, compile, evaluate, and audit, but cannot create an
-admission or mutate data.
+admission or apply remediation.

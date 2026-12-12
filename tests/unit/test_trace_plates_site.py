@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from pathlib import Path
@@ -63,7 +64,7 @@ def test_site_plates_are_drawn_labelled_and_script_free() -> None:
         labels.append(match.group(1))
     assert len(set(labels)) == len(labels), "plate labels must be distinct"
     # Facts from the observed run, present in static text without JavaScript.
-    plates_html = html[html.index("Trace sample and drawn plates") :]
+    plates_html = html[html.index('id="trace"') :]
     for marker in (
         "quality_report",
         "candidate_proposal",
@@ -93,3 +94,55 @@ def test_hosted_walkthrough_url_published_and_receipted() -> None:
     evidence = EVIDENCE.read_text(encoding="utf-8")
     assert HOSTED_WALKTHROUGH in evidence
     assert "verified live 2026-12-10" in evidence
+
+
+def test_walkthrough_explains_neon_cost_limits_before_setup() -> None:
+    guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
+    before_setup = guide.split("dq-agent setup --dsn", 1)[0]
+    assert "free plan" in before_setup
+    assert "do not add a payment method" in before_setup
+    assert "monthly compute quota" in before_setup
+    assert "suspends compute without charging you" in before_setup
+
+
+def test_saved_trace_and_separate_invoice_example_are_reachable_before_setup() -> None:
+    landing = INDEX.read_text(encoding="utf-8")
+    guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
+    assert landing.count('id="trace"') == 1
+    assert 'href="index.html#trace"' in guide.split("<pre>", 1)[0]
+    for page in (landing, guide):
+        assert 'href="https://youzaina.fr/#run-airflow"' in page
+        assert "102" in page and "104" in page
+    assert "CLI output" in landing and "two audit events" in landing
+    assert "ordered primary keys" in landing
+
+
+def test_same_count_scenario_points_to_the_restricted_postgres_test() -> None:
+    landing = INDEX.read_text(encoding="utf-8")
+    guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
+    readme = README.read_text(encoding="utf-8")
+    for page in (landing, guide, readme):
+        assert "102 and 103" in page
+        assert "test_restricted_airflow_quarantine.py" in page
+    assert 'href="#invoice"' in landing.split('id="trace"', 1)[0]
+    assert "apply_failed" in landing
+    assert "same_count" in guide
+    assert (
+        "TEST_WAREHOUSE_DSN= .venv/bin/python -m pytest -q "
+        "tests/integration/test_restricted_airflow_quarantine.py "
+        "-k 'approved_external or same_count'"
+    ) in readme.splitlines()
+
+
+def test_documented_invoice_cases_require_postgres() -> None:
+    from tests.integration import test_restricted_airflow_quarantine as quarantine
+
+    selected = {
+        name: inspect.signature(test).parameters
+        for name, test in vars(quarantine).items()
+        if name.startswith("test_") and ("approved_external" in name or "same_count" in name)
+    }
+    assert len(selected) == 2
+    for name, fixtures in selected.items():
+        assert "required_warehouse_dsn" in fixtures, name
+        assert "warehouse_dsn" not in fixtures, name

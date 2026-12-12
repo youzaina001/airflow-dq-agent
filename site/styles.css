@@ -1,28 +1,34 @@
 :root {
   color-scheme: light;
-  --ink: #1c1915;
-  --muted: #5c564c;
-  --paper: #f7f4ee;
-  --card: #fffdf8;
-  --line: #e4dccf;
-  --accent: #0f6e56;
+  --ink: #11132b;
+  --muted: #3c405c;
+  --paper: #eef1f0;
+  --card: #fbfcfc;
+  --line: #d3d9d7;
+  --accent: #23278a;
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  font-family: system-ui, sans-serif;
+  overflow-wrap: anywhere;
   color: var(--ink);
   background: var(--paper);
   line-height: 1.55;
 }
 a { color: var(--accent); }
 a:hover { text-decoration: none; }
-header, main, footer { width: min(42rem, calc(100% - 2rem)); margin-inline: auto; }
+header, main, footer { width: min(48rem, calc(100% - 2rem)); margin-inline: auto; }
 header { padding: 1.25rem 0 0.5rem; }
 nav { font-family: "Segoe UI", Helvetica, Arial, sans-serif; font-size: 0.92rem; }
-nav a { margin-right: 1rem; }
+nav, footer { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1.25rem; }
+nav { border-bottom: 1px solid var(--line); }
+nav a, footer a { display: inline-flex; align-items: center; min-height: 44px; }
+summary { padding: .65rem 0; min-height: 44px; color: var(--accent); cursor: pointer; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+h2[id] { scroll-margin-top: 1rem; }
 nav a[aria-current="page"] { color: var(--ink); text-decoration: none; font-weight: 650; }
-h1 { font-size: 2rem; line-height: 1.2; margin: 0.6rem 0 0.4rem; }
+h1 { font-size: clamp(1.8rem, 5vw, 2.8rem); letter-spacing: -.035em; line-height: 1.2; margin: 0.6rem 0 0.4rem; }
 h2 { font-size: 1.25rem; margin: 1.6rem 0 0.4rem; }
 p, li { font-size: 1.05rem; }
 .lede { font-size: 1.15rem; }
@@ -37,14 +43,23 @@ pre {
   background: var(--card);
   border: 1px solid var(--line);
   padding: 0.8rem 1rem;
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: "IBM Plex Mono", "Source Code Pro", ui-monospace, monospace;
   font-size: 0.92rem;
   line-height: 1.45;
 }
 code { font-family: "IBM Plex Mono", "Source Code Pro", ui-monospace, monospace; font-size: 0.92em; }
-.plate { margin: 1rem 0; }
+.plate { margin: 1rem 0 1.8rem; }
 .plate svg { width: 100%; height: auto; display: block; }
+@media (max-width: 47rem) {
+  /* The caption gives the same steps at reading size on a narrow screen. */
+  .plate svg { display: none; }
+  .plate { background: var(--card); padding: 1rem; border-radius: .75rem; }
+}
+.plate figcaption strong { color: var(--ink); }
+.plate figcaption ol { padding-left: 1.4rem; margin-bottom: .25rem; }
+.plate figcaption li { margin-block: .5rem; font-size: 1rem; }
 .plate figcaption { color: var(--muted); font-size: 0.95rem; margin-top: 0.5rem; }
 footer {
   font-family: "Segoe UI", Helvetica, Arial, sans-serif;

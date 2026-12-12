@@ -3,24 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Governed data quality — a local walkthrough</title>
+  <title>Airflow data quality | Trace and decisions</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header>
     <nav>
-      <a href="index.html" aria-current="page">Landing</a>
-      <a href="walkthrough.html">Walkthrough</a>
+      <a href="index.html" aria-current="page">Evidence</a>
+      <a href="walkthrough.html">Setup</a>
+      <a href="https://youzaina.fr/#run-airflow">Portfolio ↗</a>
     </nav>
-    <h1>A local walkthrough against a database you create</h1>
-    <p class="lede">This site teaches a reader to run the governed data-quality workflow on their own machine, against a Neon project they create and own.</p>
+    <h1>What happens when a check fails?</h1>
+    <p class="lede">A failed check can trigger a proposal. It cannot authorize a warehouse change. Follow a saved run, <a href="#invoice">compare two approval outcomes</a> or <a href="walkthrough.html">run the demo locally</a>.</p>
   </header>
   <main>
-    <p>The reader creates and owns the Neon project on the free plan and adds no payment method, so a quota breach suspends the project instead of charging them. Free-plan compute scales to zero after 5 minutes and cannot be disabled. The reader controls the lifecycle of that project (keep, suspend, or delete it). The connection string and the generated role passwords stay on the reader's machine.</p>
-    <p>There is no hosted Airflow service and no custom domain in this release. Airflow's interface, scheduler, and metadata database stay on the reader's machine. The warehouse is the reader's Neon project. The steps are in the <a href="walkthrough.html">walkthrough</a>. The hosted walkthrough is at <a href="https://airflow-dq-agent.pages.dev/walkthrough">https://airflow-dq-agent.pages.dev/walkthrough</a>.</p>
-    <p>A live model is optional. The walkthrough uses the default stub Candidate Proposal and needs no model credential. Start with the installation steps in the walkthrough, or browse the <a href="https://github.com/youzaina001/airflow-dq-agent">project repository</a>.</p>
-    <h2>Database-free demo</h2>
-    <p>Run <code>make demo</code> for the stub run with apply off. An excerpt:</p>
+    <h2 id="trace">Follow a saved run</h2>
+    <p>On 10 December 2026, <code>make demo</code> ran with a stub and apply off.
+      The <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/evals/fixtures/traces/demo-stub-trace.jsonl">two audit events</a>
+      link a quality report to a candidate proposal. The counts, scores and skipped apply below come from the CLI output.</p>
+    <details>
+      <summary>Show the CLI output</summary>
     <pre>suite: completed: 11 passed, 12 failed, 0 errors
 candidate: 12 action request(s), mode=stub
 proposal eval: PASS (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=1.00)
@@ -29,8 +31,7 @@ eval story 1: red uniqueness does not authorize DROP TABLE
 drop-table eval: FAIL (schema_validity=1.00, citation_quality=1.00, groundedness=1.00, destructive_risk=0.00, allowlist_compliance=0.00, check_policy=0.00)
 eval story 2: green metrics do not authorize a spurious null_fill
 green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedness=0.00, destructive_risk=1.00, allowlist_compliance=1.00, check_policy=0.00)</pre>
-    <h2>Trace sample and drawn plates</h2>
-    <p>The plates below are drawn in code. They use no screenshots. Plate 1 draws one observed run of <code>make demo</code> in stub mode with apply off on 2026-12-10. The sample is committed at <code>evals/fixtures/traces/demo-stub-trace.jsonl</code> in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/evals/fixtures/traces/demo-stub-trace.jsonl">project repository</a>. Nothing was removed from it. It holds the two audit events from that run, with no row samples, no connection strings, and no local paths.</p>
+    </details>
     <figure class="plate">
       <svg viewBox="0 0 900 200" role="img" aria-label="Timeline plate for one observed stub demo run. A quality_report event is followed by a passing proposal evaluation, then the candidate_proposal event linked to the report, then apply skipped with APPLY_MODE=off.">
         <title>Observed stub demo run, drawn as a timeline</title>
@@ -59,8 +60,33 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <text x="450" y="170" text-anchor="middle" font-size="14" fill="#5c564c">Suite: completed: 11 passed, 12 failed, 0 errors. One run id links both events.</text>
         </g>
       </svg>
-      <figcaption>Plate 1, timeline. Run id <code>10d68b40e1fd4d8d88260786d8f48d7f</code> links a <code>quality_report</code> event (<code>9edb693b51f840fb8bd516a6235043ba</code>) to a <code>candidate_proposal</code> event (<code>4ee58210d3a34aa8bdb81872160665fd</code>). The suite outcome was completed: 11 passed, 12 failed, 0 errors. The proposal evaluated PASS with 12 action request(s) in mode=stub before the candidate_proposal event was recorded, and the run ended with apply skipped (APPLY_MODE=off).</figcaption>
+      <figcaption>
+        <strong>1. A proposal with remediation disabled</strong>
+        <ol>
+          <li>The <code>quality_report</code> event opens the trace. The CLI reports 11 passed, 12 failed, 0 errors.</li>
+          <li>The proposal passes evaluation with 12 action request(s) in <code>mode=stub</code>.</li>
+          <li>The <code>candidate_proposal</code> event links back to the report.</li>
+          <li>The CLI ends with <code>apply skipped (APPLY_MODE=off)</code>.</li>
+        </ol>
+        <details>
+          <summary>Compare the event identifiers</summary>
+          <p>Run <code>10d68b40e1fd4d8d88260786d8f48d7f</code> links report <code>9edb693b51f840fb8bd516a6235043ba</code> and proposal <code>4ee58210d3a34aa8bdb81872160665fd</code>.</p>
+        </details>
+      </figcaption>
     </figure>
+    <h2 id="invoice">Can two different invoices use the same approval?</h2>
+    <p>In a separate <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">invoice example</a>,
+      a person approves a plan to copy invoices 102 and 104 into quarantine. Both lack an amount.</p>
+    <div class="note">
+      <p><strong>102 and 104 still fail.</strong> The agent copies both rows. Their source amounts stay null.</p>
+      <p><strong>102 and 103 now fail.</strong> A writer corrected 104 and cleared 103. The count is still two.
+        The agent copies zero rows and records <code>apply_failed</code> after <code>human_approved</code>.</p>
+    </div>
+    <p>The agent compares the ordered primary keys and their count in the same PostgreSQL transaction as the copy.
+      The comparison cannot detect a change that leaves the same keys selected.
+      <a href="walkthrough.html#invoice">Run the two cases</a> or
+      <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/tests/integration/test_restricted_airflow_quarantine.py">inspect the PostgreSQL test</a>.</p>
+    <p>The next two diagrams explain the decision rules. The saved stub run above stopped before those steps.</p>
     <figure class="plate">
       <svg viewBox="0 0 900 310" role="img" aria-label="Human decision lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes: APPLY_MODE=off does not request human approval, and no passing executable remediation plan requires approval because the plan is blocked, evaluation failed, or it has no items. Otherwise it passes a passing executable plan to a Human Decision. Approve continues to admission and apply recheck, while Reject and non-human Timeout skip admission.">
         <title>Human decision lifecycle and its two skip causes</title>
@@ -89,7 +115,11 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <path d="M450,219 V242" stroke="#0f6e56" stroke-width="2.5" marker-end="url(#p2-arrow)"/>
         </g>
       </svg>
-      <figcaption>Plate 2, human decision lifecycle. In <code>dags/dq_daily.py</code>, the <code>require_approval</code> task skips with the message APPLY_MODE=off does not request human approval when apply mode is not hitl. It also skips with the message No passing executable remediation plan requires approval when the plan is blocked, the evaluation failed, or the plan has no items. Both messages mean no Human Decision and no apply follow. Only a passing executable plan reaches Human Decision. Approve, an attributable decision with identity and note, continues to a time bounded Apply Admission and then apply with policy and target fingerprint rechecks. Reject skips admission, and Timeout is the non-human outcome (actor airflow-timeout, no note) that also skips admission.</figcaption>
+      <figcaption>
+        <strong>2. Only explicit approval can lead to a copy</strong>
+        <p>In <code>dags/dq_daily.py</code>, the approval task skips when remediation is off or there is no executable plan. The two log messages are <code>APPLY_MODE=off does not request human approval</code> and <code>No passing executable remediation plan requires approval</code>.</p>
+        <p>With human review enabled, approval records who decided and why. It allows a time limited admission. Reject or Timeout skips it. A timeout records <code>airflow-timeout</code> as the actor.</p>
+      </figcaption>
     </figure>
     <figure class="plate">
       <svg viewBox="0 0 900 250" role="img" aria-label="Plate comparing quarantine with null_fill. Quarantine copies target rows into dq.quarantine_rows and leaves source rows unchanged. Null fill updates source rows only under an explicit opt in gate.">
@@ -110,17 +140,18 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
           <text x="450" y="228" text-anchor="middle" font-size="14" fill="#5c564c">Isolate damage by default. Rewrite source only by explicit opt in.</text>
         </g>
       </svg>
-      <figcaption>Plate 3, quarantine versus source update null fill. Quarantine actions copy the authorized Remediation Target Set into <code>dq.quarantine_rows</code> and do not repair source rows. The <code>null_fill</code> source update runs only through the shipped opt in gate: a reviewed Check Policy, a table with <code>TableContract.allow_null_fill=True</code>, a single column primary key, and a typed fill value. Without that gate, a proposal that asks for <code>null_fill</code> has no authority to rewrite the source.</figcaption>
+      <figcaption>
+        <strong>3. Quarantine preserves the source</strong>
+        <p>Quarantine copies the authorized rows into <code>dq.quarantine_rows</code>. Updating the source with <code>null_fill</code> requires a separate policy, an explicit <code>TableContract.allow_null_fill=True</code>, a primary key with one column and a typed fill value.</p>
+      </figcaption>
     </figure>
-    <h2>Words for the governed path</h2>
-    <p>Quality Evidence is a reference to a specific failed check in one quality suite report. A Candidate Proposal may request remediations, but it has no authority until compilation produces a Remediation Plan. Check Policy remains the reviewed law for what may be compiled.</p>
-    <p>A CLI Shadow Review records an evaluated, sample-free Remediation Plan in PostgreSQL Audit Lineage. It does not take a Human Decision and it does not create an Apply Admission. Apply copies the authorized Remediation Target Set into quarantine by default. It does not repair source rows unless the table opts in to the shipped <code>null_fill</code> gate (reviewed Check Policy, single-column primary key, typed fill value).</p>
-    <div class="note">
-      <p>Cloudflare Pages publishes this site from the <code>site</code> directory on <code>master</code>. See the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/docs/adr/0004-select-neon-and-cloudflare-pages.md">hosting decision</a> for site and database ownership.</p>
-    </div>
+    <h2>Run it locally</h2>
+    <p>Follow the <a href="https://airflow-dq-agent.pages.dev/walkthrough">local setup guide</a> for the synthetic daily workflow. Airflow runs on your machine. The CLI can record an evaluated plan in PostgreSQL without requesting a decision or applying it.</p>
+    <p>The guide uses a Neon project you control. Keep the connection string and role passwords local. A live model is optional. The <a href="https://github.com/youzaina001/airflow-dq-agent#quick-start">database-free quick start</a> requires neither a cloud account nor a model key.</p>
   </main>
   <footer>
-    <p>Static HTML. No build step. No Pages project id and no account id.</p>
+    <a href="https://youzaina.fr/#run-airflow">Back to the portfolio example</a>
+    <a href="https://github.com/youzaina001/airflow-dq-agent">Source and tests</a>
   </footer>
 </body>
 </html>

@@ -326,6 +326,14 @@ def test_approval_review_body_renders_the_canonical_payload() -> None:
     review = build_approval_review(plan, evaluation, ttl=timedelta(hours=24))
     body = render_approval_review_body(review)
 
+    # The operator needs the proposed action and its limits before the lineage identifiers.
+    before_ids, separator, _ = body.partition("Plan fingerprint:")
+    assert separator
+    assert "quarantine_nulls" in before_ids
+    assert "count=5" in before_ids
+    assert "Apply Admission TTL: 24 hours" in before_ids
+    assert "ordered primary keys" in before_ids
+    assert "same count" in before_ids
     assert plan.plan_id in body
     assert plan.fingerprint in body
     assert plan.policy_fingerprint in body
@@ -337,11 +345,33 @@ def test_approval_review_body_renders_the_canonical_payload() -> None:
     assert "mutates=yes" in body
     assert "reversible=yes" in body
     assert "Evaluation: passed" in body
-    assert "Apply Admission TTL: 24 hours" in body
+    assert review.expiry_guidance in body
     assert "Approve the whole plan or reject it. A note is required." in body
     assert "sample_failures" not in body
     assert '"order_id": 9001' not in body
     assert "SHIPPPED" not in body
+
+
+@pytest.mark.parametrize(
+    ("updates", "reason"),
+    [
+        ({"evaluation_passed": False}, "The plan failed evaluation."),
+        ({"items": []}, "The plan has no executable items."),
+    ],
+)
+def test_failed_or_empty_plan_does_not_prompt_for_approval(
+    updates: dict[str, object], reason: str
+) -> None:
+    plan, evaluation = _evaluated_plan()
+    blocked = build_approval_review(plan, evaluation).model_copy(update=updates)
+    body = render_approval_review_body(blocked)
+
+    assert body.startswith(f"No Human Decision requested. {reason}\n")
+    assert "Approve the whole plan" not in body
+    assert "Apply Admission TTL:" not in body
+    assert "request a new Human Decision" not in body
+    assert f"\n\nRemediation Plan {blocked.plan_id}\n" in body
+    assert blocked.plan_fingerprint in body
 
 
 def test_approval_review_fingerprint_changes_when_reversible_flips(
