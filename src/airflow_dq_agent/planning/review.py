@@ -106,22 +106,19 @@ def build_approval_review(
 
 def render_approval_review_body(review: ApprovalReview) -> str:
     """Render the review as Airflow HITL body text with no row samples."""
+    if not review.evaluation_passed:
+        decision = "No approval requested. The plan failed evaluation."
+    elif not review.items:
+        decision = "No approval requested. The plan has no executable items."
+    else:
+        decision = "Approve the whole plan or reject it. A note is required."
     lines = [
-        f"Remediation Plan {review.plan_id}",
-        f"Plan fingerprint: {review.plan_fingerprint}",
-        f"Check Policy fingerprint: {review.policy_fingerprint}",
-        f"Quality run: {review.quality_run_id}",
-        f"Review fingerprint: {review.fingerprint}",
-        "",
+        decision,
         f"Evaluation: {'passed' if review.evaluation_passed else 'failed'}",
-        f"Evaluation id: {review.evaluation_id}",
-        f"Evaluation fingerprint: {review.evaluation_fingerprint}",
+        f"Apply Admission TTL: {review.admission_ttl_hours:g} hours after the Human Decision.",
+        "",
+        "Executable items:",
     ]
-    for score in review.evaluation_scores:
-        status = "passed" if score.passed else "failed"
-        lines.append(f"- {score.name}: {score.score} ({status}) — {score.rationale}")
-    lines.append("")
-    lines.append("Executable items:")
     if not review.items:
         lines.append("- none")
     for item in review.items:
@@ -142,13 +139,29 @@ def render_approval_review_body(review: ApprovalReview) -> str:
             f"count={item.target_count} fingerprint={item.target_fingerprint}"
         )
         lines.append(f"  Target membership: {target_membership_label(item.target_membership)}")
+    if any(item.target_membership != "no_row_targets" for item in review.items):
+        lines.extend(
+            [
+                "",
+                "Before applying, the agent rechecks the ordered primary keys and their count. "
+                "Different keys with the same count block the change. "
+                "Other field values can change without changing which keys match.",
+            ]
+        )
     lines.extend(
         [
-            "",
-            f"Apply Admission TTL: {review.admission_ttl_hours:g} hours after the Human Decision.",
             review.expiry_guidance,
             "",
-            "Approve the whole plan or reject it. A note is required.",
+            f"Remediation Plan {review.plan_id}",
+            f"Plan fingerprint: {review.plan_fingerprint}",
+            f"Check Policy fingerprint: {review.policy_fingerprint}",
+            f"Quality run: {review.quality_run_id}",
+            f"Review fingerprint: {review.fingerprint}",
+            f"Evaluation id: {review.evaluation_id}",
+            f"Evaluation fingerprint: {review.evaluation_fingerprint}",
         ]
     )
+    for score in review.evaluation_scores:
+        status = "passed" if score.passed else "failed"
+        lines.append(f"- {score.name}: {score.score} ({status}) {score.rationale}")
     return "\n".join(lines)

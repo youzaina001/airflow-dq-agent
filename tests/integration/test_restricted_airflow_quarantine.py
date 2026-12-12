@@ -264,6 +264,35 @@ def _assert_seeded_source_unchanged(source: dict[int, float | None]) -> None:
     assert set(source) == set(COMPLETE_INVOICE_IDS + MISSING_INVOICE_IDS)
 
 
+def _approve_external_plan(
+    tasks: dict[str, Callable[..., Any]],
+    report_payload: dict[str, Any],
+    evaluated_payload: dict[str, Any],
+    audit_dsn: str,
+) -> dict[str, Any]:
+    decision = _record_hitl_decision(
+        provider_event={
+            "chosen_options": ["Approve"],
+            "responded_by_user": {"id": "airflow"},
+            "params_input": {
+                "approval_note": "Copy the authorized missing-amount invoices into quarantine."
+            },
+            "timedout": False,
+        },
+        report=QualitySuiteReport.model_validate(report_payload),
+        plan=RemediationPlan.model_validate(evaluated_payload["plan"]),
+        evaluation=EvalReport.model_validate(evaluated_payload["evaluation"]),
+        evaluated_payload=evaluated_payload,
+        audit_dsn=audit_dsn,
+    )
+    assert decision.decision == "Approve"
+
+    admission_payload = tasks["admit_apply_task"](
+        report_payload, evaluated_payload, decision.model_dump(mode="json")
+    )
+    return admission_payload
+
+
 @pytest.mark.integration
 def test_approved_external_invoice_quarantine_copies_authorized_keys(
     warehouse_dsn: str,
@@ -317,25 +346,8 @@ def test_approved_external_invoice_quarantine_copies_authorized_keys(
     assert executable[0].action_id == "quarantine_nulls"
     assert executable[0].target_set.count == len(MISSING_INVOICE_IDS)
 
-    decision = _record_hitl_decision(
-        provider_event={
-            "chosen_options": ["Approve"],
-            "responded_by_user": {"id": "airflow"},
-            "params_input": {
-                "approval_note": "Copy the authorized missing-amount invoices into quarantine."
-            },
-            "timedout": False,
-        },
-        report=report,
-        plan=plan,
-        evaluation=evaluation,
-        evaluated_payload=evaluated_payload,
-        audit_dsn=credentials.audit_dsn,
-    )
-    assert decision.decision == "Approve"
-
-    admission_payload = tasks["admit_apply_task"](
-        report_payload, evaluated_payload, decision.model_dump(mode="json")
+    admission_payload = _approve_external_plan(
+        tasks, report_payload, evaluated_payload, credentials.audit_dsn
     )
     admission = ApplyAdmission.model_validate(admission_payload)
     result = tasks["apply_after_admission_task"](
@@ -360,6 +372,51 @@ def test_approved_external_invoice_quarantine_copies_authorized_keys(
     assert audit.get(report.audit_event_id or "") is not None
     assert audit.get(admission.decision_event_id) is not None
     assert audit.get(result["audit_event_id"]) is not None
+
+
+@pytest.mark.integration
+def test_same_count_different_invoice_ids_blocks_approved_copy(
+    required_warehouse_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    only_external_invoice: None,
+) -> None:
+    credentials = _seed_restricted_example(required_warehouse_dsn)
+    owner = make_engine(required_warehouse_dsn)
+    _, tasks, report_payload, evaluated_payload = _evaluate_example(
+        monkeypatch, required_warehouse_dsn, credentials
+    )
+    admission = _approve_external_plan(
+        tasks, report_payload, evaluated_payload, credentials.audit_dsn
+    )
+    # A separate writer fixes 104 and clears 103 after the approval for 102 and 104.
+    copies = text("SELECT count(*) FROM dq.quarantine_rows")
+    with owner.begin() as connection:
+        _assert_seeded_source_unchanged(_source_amounts(connection))
+        before = connection.execute(copies).scalar_one()
+        connection.execute(
+            text("UPDATE warehouse.ext_invoice SET amount = 20 WHERE invoice_id = 104")
+        )
+        connection.execute(
+            text("UPDATE warehouse.ext_invoice SET amount = NULL WHERE invoice_id = 103")
+        )
+
+    with pytest.raises(PermissionError, match="controlled target set changed"):
+        tasks["apply_after_admission_task"](report_payload, evaluated_payload, admission)
+
+    with owner.connect() as connection:
+        assert _source_amounts(connection) == {101: 10.0, 102: None, 103: None, 104: 20.0}
+        assert connection.execute(copies).scalar_one() == before
+        assert (
+            connection.execute(
+                text("SELECT count(*) FROM dq.apply_log WHERE admission_id = :admission"),
+                {"admission": admission["admission_id"]},
+            ).scalar_one()
+            == 0
+        )
+        kinds = _trace_kinds(connection, report_payload["run_id"])
+    assert "human_approved" in kinds
+    assert "apply_failed" in kinds
+    assert "apply_succeeded" not in kinds
 
 
 @pytest.mark.integration

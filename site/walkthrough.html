@@ -93,8 +93,14 @@ docker compose ps</pre>
     <pre>docker compose up -d --force-recreate airflow-apiserver airflow-scheduler airflow-dag-processor airflow-triggerer</pre>
     <p>When finished, <code>docker compose stop</code> stops the local services while keeping their data. This release includes no hosted Airflow service and no custom domain.</p>
 
-    <h2 id="invoice">7. Human Decision and apply</h2>
-    <p>Human Decision and apply stay on the existing <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">external-invoice example</a>, <code>examples/dq_external_invoice.py</code>; its setup is documented in the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/README.md#external-invoice-example-restricted-credentials">repository README</a>. Do not turn the synthetic daily demo into that journey by swapping its catalog. <code>setup</code> does not prepare that example: it does not seed the external-invoice table and it does not load that catalog.</p>
+    <h2 id="invoice">7. Compare two approval outcomes</h2>
+    <p>Run the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/tests/integration/test_restricted_airflow_quarantine.py">restricted PostgreSQL tests</a> from a checkout with development dependencies and Docker. Use a disposable database. The empty <code>TEST_WAREHOUSE_DSN</code> below tells the tests to start their own PostgreSQL container. This example needs neither Neon nor a running Airflow scheduler.</p>
+    <pre>python -m pip install -e ".[dev]"
+TEST_WAREHOUSE_DSN= python -m pytest -q \
+  tests/integration/test_restricted_airflow_quarantine.py \
+  -k 'approved_external or same_count'</pre>
+    <p>The tests call the <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">invoice task functions</a> with a stub proposer. The first copies 102 and 104. In the second, 102 and 103 have missing amounts when apply starts. The old approval cannot cover the replacement. Both tests should pass.</p>
+    <p>For the full Airflow path, follow the <a href="https://github.com/youzaina001/airflow-dq-agent#external-invoice-example-restricted-credentials">external invoice setup</a>.</p>
     <p>Apply copies the authorized Remediation Target Set into quarantine by default. It does not repair source rows unless the table opts in to the shipped <code>null_fill</code> gate. An Apply Admission is the durable authorization to execute one evaluated Remediation Plan after its whole-plan Human Decision. The check policy restricts which actions the compiler can accept.</p>
 
     <div class="note">

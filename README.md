@@ -275,6 +275,23 @@ calls. Approval copies the authorized Remediation Target Set into
 `dq.quarantine_rows`. Source rows remain unchanged; success is a quarantine copy, not
 source repair.
 
+### Can two different invoices use the same approval?
+
+| Missing amounts when apply starts | Rows copied | Result |
+| --- | ---: | --- |
+| 102 and 104, as approved | 2 | The quarantine contains both IDs. Source amounts stay null. |
+| 102 and 103 after another writer corrects 104 and clears 103 | 0 | The ordered keys changed. The audit records `human_approved` and then `apply_failed`. |
+
+The check still finds two missing amounts in both cases. The agent compares the ordered keys and count in the same transaction as the copy. A changed value that leaves those keys unchanged can still pass this comparison. After a change of keys, rebuild the plan and request a new decision.
+
+The [PostgreSQL test](tests/integration/test_restricted_airflow_quarantine.py) calls the example's task functions with restricted database logins and a stub proposer. It needs a disposable PostgreSQL instance and does not start an Airflow scheduler. With the development dependencies and Docker available, run both cases from the repository root.
+
+```bash
+TEST_WAREHOUSE_DSN= python -m pytest -q tests/integration/test_restricted_airflow_quarantine.py -k 'approved_external or same_count'
+```
+
+### Run the external example
+
 1. Install as above (`pip install -e ".[dev]"` from a checkout).
 2. Apply the packaged governance schema (dq traces, quarantine table, capability roles)
    and seed the example table. YAML equivalent: `examples/my_warehouse.yaml`.

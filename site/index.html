@@ -14,7 +14,7 @@
       <a href="https://youzaina.fr/#run-airflow">Portfolio ↗</a>
     </nav>
     <h1>What happens when a check fails?</h1>
-    <p class="lede">A failed check can trigger a proposal. It cannot authorize a warehouse change. Follow a saved run below, or <a href="walkthrough.html">run the demo locally</a>.</p>
+    <p class="lede">A failed check can trigger a proposal. It cannot authorize a warehouse change. Follow a saved run, <a href="#invoice">compare two approval outcomes</a> or <a href="walkthrough.html">run the demo locally</a>.</p>
   </header>
   <main>
     <h2 id="trace">Follow a saved run</h2>
@@ -74,10 +74,18 @@ green-report eval: FAIL (schema_validity=1.00, citation_quality=0.00, groundedne
         </details>
       </figcaption>
     </figure>
-    <h2 id="invoice">A separate example with approval</h2>
-    <p>The <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">external invoice DAG</a>
-      checks four synthetic invoices. After approval, it copies 102 and 104 to quarantine and leaves both amounts null at the source.
-      PostgreSQL rechecks the policy and the ordered primary keys and count in one transaction. Other field values can change without changing the set of matching keys.</p>
+    <h2 id="invoice">Can two different invoices use the same approval?</h2>
+    <p>In a separate <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/examples/dq_external_invoice.py">invoice example</a>,
+      a person approves a plan to copy invoices 102 and 104 into quarantine. Both lack an amount.</p>
+    <div class="note">
+      <p><strong>102 and 104 still fail.</strong> The agent copies both rows. Their source amounts stay null.</p>
+      <p><strong>102 and 103 now fail.</strong> A writer corrected 104 and cleared 103. The count is still two.
+        The agent copies zero rows and records <code>apply_failed</code> after <code>human_approved</code>.</p>
+    </div>
+    <p>The agent compares the ordered primary keys and their count in the same PostgreSQL transaction as the copy.
+      The comparison cannot detect a change that leaves the same keys selected.
+      <a href="walkthrough.html#invoice">Run the two cases</a> or
+      <a href="https://github.com/youzaina001/airflow-dq-agent/blob/master/tests/integration/test_restricted_airflow_quarantine.py">inspect the PostgreSQL test</a>.</p>
     <p>The next two diagrams explain the decision rules. The saved stub run above stopped before those steps.</p>
     <figure class="plate">
       <svg viewBox="0 0 900 310" role="img" aria-label="Human decision lifecycle plate for the dq_daily require_approval gate. The gate skips for two distinct causes: APPLY_MODE=off does not request human approval, and no passing executable remediation plan requires approval because the plan is blocked, evaluation failed, or it has no items. Otherwise it passes a passing executable plan to a Human Decision. Approve continues to admission and apply recheck, while Reject and non-human Timeout skip admission.">
