@@ -287,7 +287,7 @@ The check still finds two missing amounts in both cases. The agent compares the 
 The [PostgreSQL test](tests/integration/test_restricted_airflow_quarantine.py) calls the example's task functions with restricted database logins and a stub proposer. It needs a disposable PostgreSQL instance and does not start an Airflow scheduler. With the development dependencies and Docker available, run both cases from the repository root.
 
 ```bash
-TEST_WAREHOUSE_DSN= python -m pytest -q tests/integration/test_restricted_airflow_quarantine.py -k 'approved_external or same_count'
+TEST_WAREHOUSE_DSN= .venv/bin/python -m pytest -q tests/integration/test_restricted_airflow_quarantine.py -k 'approved_external or same_count'
 ```
 
 ### Run the external example

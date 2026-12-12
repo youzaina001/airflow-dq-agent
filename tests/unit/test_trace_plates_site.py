@@ -120,12 +120,18 @@ def test_saved_trace_and_separate_invoice_example_are_reachable_before_setup() -
 def test_same_count_scenario_points_to_the_restricted_postgres_test() -> None:
     landing = INDEX.read_text(encoding="utf-8")
     guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
-    for page in (landing, guide, README.read_text(encoding="utf-8")):
+    readme = README.read_text(encoding="utf-8")
+    for page in (landing, guide, readme):
         assert "102 and 103" in page
         assert "test_restricted_airflow_quarantine.py" in page
     assert 'href="#invoice"' in landing.split('id="trace"', 1)[0]
     assert "apply_failed" in landing
     assert "same_count" in guide
+    assert (
+        "TEST_WAREHOUSE_DSN= .venv/bin/python -m pytest -q "
+        "tests/integration/test_restricted_airflow_quarantine.py "
+        "-k 'approved_external or same_count'"
+    ) in readme.splitlines()
 
 
 def test_documented_invoice_cases_require_postgres() -> None:
