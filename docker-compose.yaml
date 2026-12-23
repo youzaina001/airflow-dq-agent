@@ -1,6 +1,7 @@
 # LocalExecutor Airflow 3.4.0 + a separate synthetic warehouse.
 # HITL (ApprovalOperator) needs the triggerer on 3.4.0.
 # Default APPLY_MODE=off — the DAG never mutates without a human.
+# Ports are published on 127.0.0.1 only: this stack is a local demo.
 
 x-airflow-common: &airflow-common
   build: .
@@ -92,7 +93,7 @@ services:
       POSTGRES_PASSWORD: dq
       POSTGRES_DB: warehouse
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - warehouse_pg:/var/lib/postgresql/data
       - ./src/airflow_dq_agent/demo/ddl.sql:/docker-entrypoint-initdb.d/01_ddl.sql:ro
@@ -114,7 +115,7 @@ services:
     volumes:
       - ./src:/opt/airflow/src
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     command: >
       python -m airflow_dq_agent.demo.catalog
     depends_on:
@@ -126,7 +127,7 @@ services:
     <<: *airflow-common
     command: api-server
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/version"]
       interval: 30s

@@ -96,6 +96,14 @@ def test_hosted_walkthrough_url_published_and_receipted() -> None:
     assert "verified live 2026-12-10" in evidence
 
 
+def test_guides_warn_about_the_public_demo_login_before_real_databases() -> None:
+    guide = " ".join((INDEX.parent / "walkthrough.html").read_text(encoding="utf-8").split())
+    readme = " ".join(README.read_text(encoding="utf-8").split())
+    assert "This login is public" in readme
+    warning = guide.index("The demo login of Airflow is public")
+    assert warning < guide.index("docker compose up -d airflow-apiserver")
+
+
 def test_walkthrough_explains_neon_cost_limits_before_setup() -> None:
     guide = (INDEX.parent / "walkthrough.html").read_text(encoding="utf-8")
     before_setup = guide.split("dq-agent setup --dsn", 1)[0]

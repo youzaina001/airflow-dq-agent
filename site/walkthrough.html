@@ -77,6 +77,9 @@ dq-agent shadow</pre>
 
     <h2>6. Local Airflow for the synthetic daily demo</h2>
     <p>The repository's <code>docker-compose.yaml</code> runs the synthetic daily demo in <code>dags/dq_daily.py</code>. Keep the exported settings from step 5 in this terminal. Compose explicitly passes <code>READ_DSN</code>, <code>AUDIT_DSN</code>, <code>APPLY_DSN</code>, <code>TRACE_POSTGRES</code>, <code>LLM_MODE</code>, and <code>APPLY_MODE</code> into the Airflow services. Do not merely set unexported shell variables or edit a host-only configuration file: the scheduler and DAG processor must receive the printed Neon logins.</p>
+    <div class="note">
+      <p>The demo login of Airflow is public, and this step gives Airflow your Neon logins. Run it only on a computer that you alone use.</p>
+    </div>
     <p>Build the image, initialize the local metadata database and UI account, then start the interface, scheduler, DAG processor, and triggerer:</p>
     <pre>export AIRFLOW_UID="$(id -u)"
 mkdir -p logs plugins config dags traces
