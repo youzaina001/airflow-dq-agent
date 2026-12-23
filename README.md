@@ -137,7 +137,10 @@ make seed
 ```
 
 Open `http://localhost:8080` and sign in with `airflow` / `airflow`. Compose publishes
-its ports on `127.0.0.1` only, so open the interface on the same machine. For HITL/apply,
+its ports on `127.0.0.1` only, so open the interface on the same machine. Use Docker
+Engine 28.0 or newer: in older releases, hosts on the same network segment can reach
+such ports ([Docker documentation](https://docs.docker.com/engine/network/port-publishing/)).
+For HITL/apply,
 copy `examples/dq_external_invoice.py` into `dags/` and follow the
 [external invoice setup](#external-invoice-example-restricted-credentials) for
 restricted credentials and the Human Decision allow-list. The synthetic `dq_daily` DAG
