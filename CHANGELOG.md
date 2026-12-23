@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Compose publishes the Airflow interface, the demo warehouse and the demo
+  catalog on `127.0.0.1` only. Clients on the same machine need no change. To
+  use the stack from another machine, forward the port over SSH.
 - **Breaking (Policy Snapshot):** Added strict-boolean fail-closed
   `TableContract.allow_null_fill: StrictBool = False` opt-in enforcement on
   `null_fill` (with `extra="forbid"` on `TableContract`) and lifted hardcoded
