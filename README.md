@@ -140,8 +140,9 @@ Open `http://localhost:8080` and sign in with `airflow` / `airflow`. Compose pub
 its ports on `127.0.0.1` only, so open the interface on the same machine. Use Docker
 Engine 28.0 or newer: in older releases, hosts on the same network segment can reach
 such ports ([Docker documentation](https://docs.docker.com/engine/network/port-publishing/)).
-For HITL/apply,
-copy `examples/dq_external_invoice.py` into `dags/` and follow the
+This login is public, so connect real databases only on a machine that you alone use.
+
+For HITL/apply, copy `examples/dq_external_invoice.py` into `dags/` and follow the
 [external invoice setup](#external-invoice-example-restricted-credentials) for
 restricted credentials and the Human Decision allow-list. The synthetic `dq_daily` DAG
 is paused when created and remains the `make compose-smoke` demo.
