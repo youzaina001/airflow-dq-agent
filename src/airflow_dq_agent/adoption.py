@@ -418,33 +418,32 @@ def register_null_fill_patient_sex() -> None:
         action_id="null_fill",
         parameters={"fill_value": NULL_FILL_PATIENT_VALUE},
     )
-    if NULL_FILL_PATIENT_TABLE not in TABLE_CONTRACTS:
-        register_contract(expected_contract)
     existing = CHECK_SPECS.get(NULL_FILL_PATIENT_CHECK_ID)
     if existing is not None and existing.policies != [expected_policy]:
         raise ValueError(
             f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with a different Check Policy"
         )
-    live_contract = TABLE_CONTRACTS[NULL_FILL_PATIENT_TABLE]
-    if live_contract.allow_null_fill is not True:
-        raise ValueError(
-            f"{NULL_FILL_PATIENT_TABLE!r} is already registered with allow_null_fill=False"
-        )
-    if (
-        live_contract.schema_name,
-        live_contract.primary_key,
-        live_contract.columns,
-        live_contract.foreign_keys,
-    ) != (
-        expected_contract.schema_name,
-        expected_contract.primary_key,
-        expected_contract.columns,
-        expected_contract.foreign_keys,
-    ):
-        raise ValueError(
-            f"{NULL_FILL_PATIENT_TABLE!r} is already registered with an incompatible TableContract "
-            f"(got {live_contract.qualified!r})"
-        )
+    live_contract = TABLE_CONTRACTS.get(NULL_FILL_PATIENT_TABLE)
+    if live_contract is not None:
+        if live_contract.allow_null_fill is not True:
+            raise ValueError(
+                f"{NULL_FILL_PATIENT_TABLE!r} is already registered with allow_null_fill=False"
+            )
+        if live_contract != expected_contract:
+            differing = ", ".join(
+                name
+                for name in TableContract.model_fields
+                if getattr(live_contract, name) != getattr(expected_contract, name)
+            )
+            detail = (
+                f"got {live_contract.qualified!r}; differing fields: {differing}"
+                if live_contract.qualified != expected_contract.qualified
+                else f"differing fields: {differing}"
+            )
+            raise ValueError(
+                f"{NULL_FILL_PATIENT_TABLE!r} is already registered with an incompatible "
+                f"TableContract ({detail})"
+            )
     if existing is not None and (
         existing.table,
         existing.column,
@@ -459,7 +458,11 @@ def register_null_fill_patient_sex() -> None:
         raise ValueError(
             f"{NULL_FILL_PATIENT_CHECK_ID!r} is already registered with an incompatible CheckSpec"
         )
-    if existing is None:
+    if live_contract is None:
+        register_contract(expected_contract)
+    if existing is not None:
+        return
+    try:
         register_check(
             CheckSpec(
                 check_id=NULL_FILL_PATIENT_CHECK_ID,
@@ -470,6 +473,10 @@ def register_null_fill_patient_sex() -> None:
                 policies=[expected_policy],
             )
         )
+    except Exception:
+        if live_contract is None:
+            del TABLE_CONTRACTS[NULL_FILL_PATIENT_TABLE]
+        raise
 
 
 def seed_null_fill_patient_sex(dsn: str) -> None:

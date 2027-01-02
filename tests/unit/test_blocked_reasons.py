@@ -13,12 +13,13 @@ from airflow_dq_agent.contracts import (
     TargetSet,
 )
 from airflow_dq_agent.contracts.fingerprints import canonical_fingerprint
-from airflow_dq_agent.contracts.models import CheckResult, QualitySuiteReport
+from airflow_dq_agent.contracts.models import CheckResult, CheckStatus, QualitySuiteReport
 from airflow_dq_agent.demo import seeded_failure_report
 from airflow_dq_agent.planning import compile_remediation_plan
 from airflow_dq_agent.quality.registry import CHECK_SPECS, CheckPolicy, CheckSpec
 from airflow_dq_agent.traces.lineage import plan_event
 
+INCOMPLETE_SUITE_REASON = "quality suite is incomplete"
 UNKNOWN_CHECK_REASON = "unknown check is not in the quality catalog"
 INVALID_EVIDENCE_REASON = "candidate evidence is invalid for this quality report"
 UNSUPPORTED_ACTION_REASON = "requested action is unsupported by the check policy"
@@ -83,6 +84,40 @@ def _assert_sample_free_blocked_lineage(plan: RemediationPlan, reason: str) -> N
         assert token not in comparable
     assert "c101.invalid" not in body
     assert "secret" not in body.lower()
+
+
+def test_incomplete_suite_precedes_invalid_evidence_and_unsupported_action() -> None:
+    report = seeded_failure_report()
+    failed = report.get("fact_orders.total_amount.completeness")
+    errored = report.get("fact_orders.status.validity")
+    assert failed is not None and errored is not None
+    incomplete_report = report.model_copy(
+        update={"checks": [failed, errored.model_copy(update={"status": CheckStatus.ERROR})]}
+    )
+    candidate = _candidate("null_fill", failed.check_id, "warehouse.dim_customer")
+
+    plan = compile_remediation_plan(incomplete_report, candidate, target_sets=_NoTargetLookup())
+
+    # One reason for the held item and one for the incomplete suite.
+    assert plan.items[0].kind == "non_executable"
+    assert plan.blocked_reasons == [INCOMPLETE_SUITE_REASON, INCOMPLETE_SUITE_REASON]
+    assert INVALID_EVIDENCE_REASON not in plan.blocked_reasons
+    assert UNSUPPORTED_ACTION_REASON not in plan.blocked_reasons
+    _assert_sample_free_blocked_lineage(plan, INCOMPLETE_SUITE_REASON)
+
+
+@pytest.mark.parametrize("action_id", ["null_fill", "unknown_action"])
+def test_invalid_evidence_precedes_unsupported_action_on_complete_suite(action_id: str) -> None:
+    one_failure_report, failed = _one_failure_report()
+    candidate = _candidate(action_id, failed.check_id, "warehouse.dim_customer")
+
+    plan = compile_remediation_plan(one_failure_report, candidate, target_sets=_NoTargetLookup())
+
+    assert plan.items[0].kind == "non_executable"
+    assert plan.blocked_reasons == [INVALID_EVIDENCE_REASON]
+    assert UNSUPPORTED_ACTION_REASON not in plan.blocked_reasons
+    assert UNKNOWN_CHECK_REASON not in plan.blocked_reasons
+    _assert_sample_free_blocked_lineage(plan, INVALID_EVIDENCE_REASON)
 
 
 def test_compiler_blocks_catalogued_but_unreviewed_null_fill_without_target_lookup() -> None:

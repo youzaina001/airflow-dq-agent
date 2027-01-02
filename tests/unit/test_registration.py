@@ -101,6 +101,32 @@ def test_register_check_rejects_duplicate_check_id() -> None:
         register_check(_invoice_completeness())
 
 
+def test_uniqueness_column_must_belong_to_business_key() -> None:
+    register_contract(_invoice_contract())
+    with pytest.raises(ValueError, match=r"column.*business_key"):
+        CheckSpec(
+            check_id="ext_invoice.uniqueness",
+            table="ext_invoice",
+            column="amount",
+            dimension=Dimension.UNIQUENESS,
+            description="Invoice IDs must be unique",
+            business_key=["invoice_id"],
+        )
+
+
+@pytest.mark.parametrize("column", [None, "order_ts"])
+def test_uniqueness_allows_omitted_column_or_any_key_member(column: str | None) -> None:
+    spec = CheckSpec(
+        check_id="fact_orders.composite.uniqueness",
+        table="fact_orders",
+        column=column,
+        dimension=Dimension.UNIQUENESS,
+        description="One order per customer and timestamp",
+        business_key=["customer_sk", "order_ts"],
+    )
+    assert spec.column == column
+
+
 def _invoice_frames() -> dict[str, pl.DataFrame]:
     return {
         "ext_invoice": pl.DataFrame(

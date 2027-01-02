@@ -194,7 +194,7 @@ def test_null_fill_derivation_preserves_json_iso_date_string(
     ("dimension", "extra"),
     [
         (Dimension.VALIDITY, {}),
-        (Dimension.UNIQUENESS, {"business_key": ["subject_id"]}),
+        (Dimension.UNIQUENESS, {"business_key": ["sex"]}),
         (Dimension.REFERENTIAL_INTEGRITY, {}),
         (Dimension.SCHEMA_DRIFT, {}),
     ],
@@ -759,6 +759,28 @@ tables:
     assert saved_contracts == TABLE_CONTRACTS
 
 
+@pytest.mark.parametrize(
+    ("spelling", "expected"),
+    [("true", True), ("yes", True), ("on", True), ("false", False), ("no", False), ("off", False)],
+)
+def test_allow_null_fill_accepts_unquoted_yaml_booleans(
+    spelling: str, expected: bool, tmp_path: Path
+) -> None:
+    registry = tmp_path / "boolean.yaml"
+    registry.write_text(
+        f"""tables:
+  - table: ext_flags
+    grain: one row per id
+    description: YAML boolean opt-in
+    primary_key: [id]
+    columns: [{{name: id, dtype: int64}}]
+    allow_null_fill: {spelling}
+"""
+    )
+    load_registry(registry)
+    assert get_table_contract("ext_flags").allow_null_fill is expected
+
+
 def test_table_contract_forbids_unknown_fields_and_typo_keys(tmp_path: Path) -> None:
     with pytest.raises(ValidationError, match="allow_null_fil"):
         TableContract(
@@ -829,6 +851,89 @@ def test_register_null_fill_patient_sex_is_idempotent_and_refuses_policy_conflic
     CHECK_SPECS.clear()
     with pytest.raises(ValueError, match="allow_null_fill=False"):
         register_null_fill_patient_sex()
+
+
+@pytest.mark.parametrize(
+    ("fill_value", "refusal"), [("U", "incompatible CheckSpec"), ("F", "different Check Policy")]
+)
+def test_refused_patient_adoption_preserves_both_registries(
+    only_null_fill_patient_sex: None, fill_value: str, refusal: str
+) -> None:
+    from airflow_dq_agent.adoption import NULL_FILL_PATIENT_CHECK_ID, register_null_fill_patient_sex
+
+    contract = TABLE_CONTRACTS.pop("dim_patient").model_copy(update={"table": "other_patient"})
+    CHECK_SPECS.clear()
+    register_contract(contract)
+    register_check(
+        CheckSpec(
+            check_id=NULL_FILL_PATIENT_CHECK_ID,
+            table=contract.table,
+            column="sex",
+            dimension=Dimension.COMPLETENESS,
+            description="Reserved ID on another table",
+            policies=[CheckPolicy(action_id="null_fill", parameters={"fill_value": fill_value})],
+        )
+    )
+    contracts, checks = dict(TABLE_CONTRACTS), dict(CHECK_SPECS)
+
+    with pytest.raises(ValueError, match=refusal):
+        register_null_fill_patient_sex()
+    assert contracts == TABLE_CONTRACTS
+    assert checks == CHECK_SPECS
+
+
+def test_invalid_patient_policy_rolls_back_new_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from airflow_dq_agent import adoption
+
+    TABLE_CONTRACTS.clear()
+    CHECK_SPECS.clear()
+    monkeypatch.setattr(adoption, "NULL_FILL_PATIENT_VALUE", "Z")
+    with pytest.raises(ValueError, match="allowed_values"):
+        adoption.register_null_fill_patient_sex()
+    assert not TABLE_CONTRACTS
+    assert not CHECK_SPECS
+
+
+def test_patient_adoption_reraises_lookup_errors_without_leaving_a_check(
+    only_null_fill_patient_sex: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from airflow_dq_agent.adoption import register_null_fill_patient_sex
+
+    def unavailable_action(action_id: str) -> None:
+        raise RuntimeError(f"cannot load {action_id}")
+
+    contract = get_table_contract("dim_patient")
+    CHECK_SPECS.clear()
+    monkeypatch.setattr(action_definitions, "get_governed_action", unavailable_action)
+    with pytest.raises(RuntimeError, match="cannot load null_fill"):
+        register_null_fill_patient_sex()
+    assert get_table_contract("dim_patient") is contract
+    assert not CHECK_SPECS
+
+
+@pytest.mark.parametrize(
+    ("updates", "expected_fields"),
+    [
+        ({"grain": "different"}, "grain"),
+        ({"description": "different"}, "description"),
+        ({"grain": "different", "description": "other"}, "grain, description"),
+    ],
+)
+def test_patient_adoption_rejects_contract_metadata_drift(
+    only_null_fill_patient_sex: None, updates: dict[str, str], expected_fields: str
+) -> None:
+    from airflow_dq_agent.adoption import register_null_fill_patient_sex
+
+    contract = get_table_contract("dim_patient").model_copy(update=updates)
+    TABLE_CONTRACTS[contract.table] = contract
+    CHECK_SPECS.clear()
+    with pytest.raises(
+        ValueError,
+        match=rf"incompatible TableContract \(differing fields: {re.escape(expected_fields)}\)",
+    ):
+        register_null_fill_patient_sex()
+    assert get_table_contract(contract.table) is contract
+    assert not CHECK_SPECS
 
 
 def test_register_null_fill_patient_sex_refuses_wrong_schema_and_shape() -> None:

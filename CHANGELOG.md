@@ -4,6 +4,11 @@
 
 ### Changed
 
+- `CheckSpec` uniqueness validation now refuses a named `column` outside
+  `business_key`, and `register_null_fill_patient_sex` now refuses `grain` or
+  `description` drift on an existing `TableContract` (alongside rollback on
+  rejected registration). Existing configurations with an unrelated uniqueness
+  `column` or drifted `dim_patient` metadata must be updated (#172).
 - Compose publishes the Airflow interface, the demo warehouse and the demo
   catalog on `127.0.0.1` only. Clients on the same machine need no change. To
   use the stack from another machine, forward the port over SSH. The example
