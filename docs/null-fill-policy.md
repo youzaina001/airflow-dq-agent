@@ -17,6 +17,7 @@ Every `null_fill` Check Policy enforces:
 
 1. `dimension` must be `completeness`.
 2. Target table must explicitly opt in via `TableContract.allow_null_fill=True` (strict boolean `StrictBool`, default `False`; unknown `TableContract` fields are forbidden) and have a single-column primary key.
+   Unquoted `true`, `yes`, and `on` enable `allow_null_fill` in YAML. Unquoted `false`, `no`, and `off` disable it. Quoted strings and integers are invalid.
 3. Target column cannot be part of the primary key.
 4. `fill_value` cannot be `NULL`, must coerce to the declared column `dtype`, and must belong to `allowed_values` when declared. An `int64` value must fit the 64-bit range, and an integer for a `float64` column must convert to a float exactly (for example, `9007199254740993` is refused). The review shows the same typed value the `UPDATE` binds.
 5. Candidate proposals can only name `action_id: "null_fill"` and cite failed-check `QualityEvidence`; the compiler derives the target column and fixed fill value from the Check Policy and binds both into the `ApprovalReview` fingerprint.

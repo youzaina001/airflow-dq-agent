@@ -57,8 +57,11 @@ class CheckSpec(BaseModel):
             )
             if not has_rule and not contract.column(self.column).allowed_values:
                 raise ValueError(f"{self.check_id} has no validity rule")
-        if self.dimension is Dimension.UNIQUENESS and not self.business_key:
-            raise ValueError(f"{self.check_id} uniqueness check must declare a business_key")
+        if self.dimension is Dimension.UNIQUENESS:
+            if not self.business_key:
+                raise ValueError(f"{self.check_id} uniqueness check must declare a business_key")
+            if self.column is not None and self.column not in self.business_key:
+                raise ValueError(f"{self.check_id} uniqueness column must belong to business_key")
         if self.dimension is Dimension.REFERENTIAL_INTEGRITY and (
             self.column is None
             or not any(foreign_key[0] == self.column for foreign_key in contract.foreign_keys)
@@ -85,7 +88,7 @@ def register_check(spec: CheckSpec) -> None:
 
         for policy in spec.policies:
             get_governed_action(policy.action_id).derive_params(spec)
-    except (KeyError, ValueError):
+    except Exception:
         del CHECK_SPECS[spec.check_id]
         raise
 

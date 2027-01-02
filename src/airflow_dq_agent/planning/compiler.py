@@ -27,6 +27,8 @@ from airflow_dq_agent.planning.integrity import (
 from airflow_dq_agent.planning.policy_snapshot import policy_snapshot_fingerprint
 from airflow_dq_agent.planning.targets import TargetSetLimitExceededError
 
+_INCOMPLETE_SUITE_REASON = "quality suite is incomplete"
+
 
 class TargetSetResolver(Protocol):
     """The seam that obtains an exact, non-durable remediation target summary."""
@@ -175,7 +177,7 @@ def compile_remediation_plan(
                     _blocked_item(
                         index=index,
                         evidence=evidence,
-                        reason="quality suite is incomplete",
+                        reason=_INCOMPLETE_SUITE_REASON,
                     )
                 )
     else:
@@ -275,7 +277,7 @@ def compile_remediation_plan(
                         reason=(
                             exc.blocked_reason
                             if isinstance(exc, check_policy.PolicyRefusal)
-                            else "candidate action is unavailable under the controlled policy"
+                            else check_policy.ACTION_UNAVAILABLE_REASON
                         ),
                     )
                 )
@@ -301,7 +303,7 @@ def compile_remediation_plan(
         )
     blocked_reasons = [item.reason for item in items if isinstance(item, NonExecutablePlanItem)]
     if report.incomplete:
-        blocked_reasons.append("quality suite is incomplete")
+        blocked_reasons.append(_INCOMPLETE_SUITE_REASON)
     policy_fingerprint = canonical_fingerprint(
         [item.policy_fingerprint for item in items if isinstance(item, ExecutablePlanItem)]
     )
