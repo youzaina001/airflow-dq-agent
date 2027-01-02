@@ -30,13 +30,13 @@ dependencies = [
 
 [project.optional-dependencies]
 airflow = [
-  "apache-airflow==3.4.0",
+  "apache-airflow==3.4.1",
   "apache-airflow-providers-common-ai[openai,mcp,sql]==1.2.0",
-  "apache-airflow-providers-common-compat==1.23.1",
-  "apache-airflow-providers-standard==1.22.0",
-  "apache-airflow-providers-fab==3.11.1",
+  "apache-airflow-providers-common-compat==1.24.0",
+  "apache-airflow-providers-standard==1.23.0",
+  "apache-airflow-providers-fab==3.12.1",
   "apache-airflow-providers-postgres==7.1.2",
-  "apache-airflow-providers-common-sql==3.1.0",
+  "apache-airflow-providers-common-sql==3.2.1",
   "opentelemetry-exporter-prometheus==0.66b2",
 ]
 dev = [
